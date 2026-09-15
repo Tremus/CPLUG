@@ -1089,10 +1089,10 @@ DWORD WINAPI Cplug_Audio_RunProcessThread(LPVOID data)
     g_DebugMidiWorstLateFrames = 0;
     // Largest gap between frames written and the device position, and when it happened. The steady gap
     // ignores the first 500ms, to see whether the measured latency is a startup spike
-    INT64 debugWorstGapFrames     = 0;
-    INT64 debugWorstGapAtFrames   = 0;
-    INT64 debugSteadyGapFrames    = 0;
-    INT64 debugWarmupFrames       = g_Audio.SampleRate / 2;
+    INT64 debugWorstGapFrames   = 0;
+    INT64 debugWorstGapAtFrames = 0;
+    INT64 debugSteadyGapFrames  = 0;
+    INT64 debugWarmupFrames     = g_Audio.SampleRate / 2;
 #if CPLUG_DEBUG_MIDI_LATENCY == 2
     midiLatencyFrames = 0;
 #endif
