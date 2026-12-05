@@ -2,12 +2,14 @@
  * For licensing and more info see https://github.com/Tremus/CPLUG */
 
 // Emscripten + WebGPU (emdawnwebgpu: link with --use-port=emdawnwebgpu). The GUI draws into a <canvas>
-// Mouse, wheel, keyboard, focus and cursor work. No clipboard or file dialogs yet
+// Mouse, wheel, keyboard, focus, cursor, clipboard and open file dialogs work. Save and folder dialogs don't exist
 
 #include "window.h"
 
 #include <emscripten.h>
 #include <emscripten/html5.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <webgpu/webgpu.h>
 
@@ -40,6 +42,7 @@ typedef struct PWWebWindow
 
     bool     mouse_inside; // Mouse is over the canvas
     uint32_t buttons_down; // PW_MOD_XXX_BUTTON pressed on the canvas. The canvas holds pointer capture while any are
+    uint32_t paste_mods;   // Modifiers of the last Ctrl/Cmd+V. Its key down is sent from the paste event
 } PWWebWindow;
 
 enum PWWebDeviceState
@@ -63,6 +66,15 @@ static struct
     PWWebWindow* windows[PW_WEB_MAX_WINDOWS];
 
     bool is_mac; // Cmd is the platform ctrl key
+
+    // Reading the clipboard is async and asks permission, so the last pasted or copied text is kept here instead.
+    // PW_MALLOC'd, or NULL
+    char* clipboard;
+
+    // The open file dialog in progress. Only one at a time
+    pw_choose_file_callback choose_file_callback;
+    void*                   choose_file_data;
+    uint32_t                choose_file_count; // Names the folder each pick is copied into
 } g_pwweb;
 
 // clang-format off
@@ -409,6 +421,15 @@ static bool pwweb_on_key(int event_type, const EmscriptenKeyboardEvent* ke, void
     else if (key == 173)
         key = PW_KEY_MINUS;
 
+    // Ctrl/Cmd+V fires keydown before paste, so the clipboard text isn't known yet. The key down is sent from the paste
+    // event instead (pwweb_on_paste), once the text is cached
+    const bool platform_shortcut = ke->ctrlKey || ke->metaKey;
+    if (event_type == EMSCRIPTEN_EVENT_KEYDOWN && platform_shortcut && key == PW_KEY_V)
+    {
+        pw->paste_mods = mods;
+        return false;
+    }
+
     PWEvent e = {
         .type            = event_type == EMSCRIPTEN_EVENT_KEYDOWN ? PW_EVENT_KEY_DOWN : PW_EVENT_KEY_UP,
         .gui             = pw->gui,
@@ -419,7 +440,6 @@ static bool pwweb_on_key(int event_type, const EmscriptenKeyboardEvent* ke, void
 
     // KeyboardEvent.key is the produced character when it's one code point, and a name ("Enter", "ArrowLeft") when
     // it isn't. Shortcuts with ctrl or cmd aren't text, as on the desktop
-    const bool platform_shortcut = ke->ctrlKey || ke->metaKey;
     if (event_type == EMSCRIPTEN_EVENT_KEYDOWN && !platform_shortcut)
     {
         const unsigned char* k   = (const unsigned char*)ke->key;
@@ -465,6 +485,49 @@ static bool pwweb_on_blur(int event_type, const EmscriptenFocusEvent* fe, void* 
     return false;
 }
 
+// Called from the paste listener. text was malloc'd by stringToNewUTF8. PW_MALLOC may be another allocator, so copy it
+EMSCRIPTEN_KEEPALIVE void pwweb_on_paste(PWWebWindow* pw, char* text)
+{
+    const size_t len = strlen(text);
+    char*        cpy = PW_MALLOC(len + 1);
+    memcpy(cpy, text, len + 1);
+    free(text);
+    if (g_pwweb.clipboard)
+        PW_FREE(g_pwweb.clipboard);
+    g_pwweb.clipboard = cpy;
+
+    if (!pw->gui)
+        return;
+    PWEvent e = {
+        .type            = PW_EVENT_KEY_DOWN,
+        .gui             = pw->gui,
+        .key.virtual_key = PW_KEY_V,
+        .key.modifiers   = pw->paste_mods ? pw->paste_mods : PW_MOD_PLATFORM_KEY_CTRL,
+    };
+    pw_event(&e);
+}
+
+// The paste event also fires for the browser's Edit menu, where there was no keydown. Either way the GUI gets Ctrl+V
+// clang-format off
+EM_JS_DEPS(pwweb_paste_deps, "$stringToNewUTF8");
+EM_JS(void, pwweb_set_paste_listener, (const char* selector, void* pw, int on), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    if (canvas.pwwebPaste)
+    {
+        canvas.removeEventListener("paste", canvas.pwwebPaste);
+        canvas.pwwebPaste = null;
+    }
+    if (!on)
+        return;
+    canvas.pwwebPaste = (e) => {
+        e.preventDefault();
+        const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+        _pwweb_on_paste(pw, stringToNewUTF8(text));
+    };
+    canvas.addEventListener("paste", canvas.pwwebPaste);
+});
+// clang-format on
+
 static void pwweb_set_input_callbacks(PWWebWindow* pw, bool on)
 {
     const char* canvas = PW_WEB_CANVAS_SELECTOR;
@@ -479,6 +542,8 @@ static void pwweb_set_input_callbacks(PWWebWindow* pw, bool on)
     emscripten_set_keyup_callback(canvas, user, false, key);
 
     emscripten_set_blur_callback(canvas, user, false, on ? pwweb_on_blur : NULL);
+
+    pwweb_set_paste_listener(canvas, pw, on);
 }
 
 static void pwweb_open_window(PWWebWindow* pw)
@@ -628,9 +693,45 @@ float pw_get_backing_scale_factor(void* _pw)
     return (float)pw->dpr;
 }
 
-void pw_set_clipboard_text(void* pw, const char* text) {}
-bool pw_get_clipboard_text(void* pw, char** out, size_t* len) { return false; }
-void pw_free_clipboard_text(char* ptr) {}
+// clang-format off
+// Needs a secure context, and transient user activation in some browsers. Copies happen in key and mouse handlers, so
+// they have it. A failed write still leaves the text in g_pwweb.clipboard, so copy and paste within the GUI work
+EM_JS(void, pwweb_write_clipboard, (const char* text), {
+    const str = UTF8ToString(text);
+    if (navigator.clipboard && navigator.clipboard.writeText)
+        navigator.clipboard.writeText(str).catch((err) => console.warn("Clipboard write failed:", err));
+});
+// clang-format on
+
+void pw_set_clipboard_text(void* pw, const char* text)
+{
+    const size_t len = strlen(text);
+    char*        cpy = PW_MALLOC(len + 1);
+    memcpy(cpy, text, len + 1);
+    if (g_pwweb.clipboard)
+        PW_FREE(g_pwweb.clipboard);
+    g_pwweb.clipboard = cpy;
+
+    pwweb_write_clipboard(text);
+}
+
+// The text from the last paste event or pw_set_clipboard_text. Ctrl/Cmd+V always reads fresh text, because its key
+// down is sent after the paste event
+bool pw_get_clipboard_text(void* pw, char** out, size_t* len)
+{
+    *out = NULL;
+    *len = 0;
+    if (!g_pwweb.clipboard)
+        return false;
+
+    const size_t n   = strlen(g_pwweb.clipboard);
+    char*        cpy = PW_MALLOC(n + 1);
+    memcpy(cpy, g_pwweb.clipboard, n + 1);
+    *out = cpy;
+    *len = n;
+    return true;
+}
+void pw_free_clipboard_text(char* ptr) { PW_FREE(ptr); }
 
 void pw_set_mouse_cursor(void* pw, enum PWCursorType type)
 {
@@ -658,7 +759,120 @@ void pw_beep() {}
 
 void pw_drag_files(void* pw, const char* const* paths, uint32_t num_paths) {}
 
-bool pw_choose_file(const struct PWChooseFileArgs* args) { return false; }
+// Called once the chosen files are in MEMFS. paths holds num_paths \0 terminated paths back to back, malloc'd by
+// pwweb_open_file_input, or is NULL if the user cancelled
+EMSCRIPTEN_KEEPALIVE void pwweb_on_files_chosen(char* paths, int num_paths)
+{
+    pw_choose_file_callback callback = g_pwweb.choose_file_callback;
+    void*                   data     = g_pwweb.choose_file_data;
+    g_pwweb.choose_file_callback     = NULL;
+    g_pwweb.choose_file_data         = NULL;
+    if (!callback)
+    {
+        free(paths);
+        return;
+    }
+
+    if (paths == NULL || num_paths <= 0)
+    {
+        callback(data, NULL, 0);
+        free(paths);
+        return;
+    }
+
+    const char** list = PW_MALLOC(sizeof(*list) * (size_t)num_paths);
+    const char*  it   = paths;
+    for (int i = 0; i < num_paths; i++)
+    {
+        list[i]  = it;
+        it      += strlen(it) + 1;
+    }
+    callback(data, list, (uint32_t)num_paths);
+    PW_FREE(list);
+    free(paths);
+}
+
+// <input type="file"> → MEMFS. Each pick gets its own folder, so files with the same name never replace each other
+// and paths stay valid for the rest of the session. Must run during a user gesture, which pw_choose_file callers are.
+// The cancel event exists in every browser with WebGPU
+// clang-format off
+EM_JS_DEPS(pwweb_file_input_deps, "$stringToNewUTF8,$FS");
+EM_JS(void, pwweb_open_file_input, (const char* accept, int multiple, const char* folder), {
+    const input    = document.createElement("input");
+    input.type     = "file";
+    input.accept   = UTF8ToString(accept);
+    input.multiple = multiple != 0;
+    const dir      = UTF8ToString(folder);
+
+    input.addEventListener("cancel", () => _pwweb_on_files_chosen(0, 0));
+    input.addEventListener("change", async () => {
+        const paths = [];
+        try
+        {
+            FS.mkdirTree(dir);
+            for (const file of input.files)
+            {
+                const data = new Uint8Array(await file.arrayBuffer());
+                const path = dir + "/" + file.name;
+                FS.writeFile(path, data);
+                paths.push(path);
+            }
+        }
+        catch (err)
+        {
+            console.error("Loading the chosen file failed:", err);
+        }
+        if (paths.length == 0)
+        {
+            _pwweb_on_files_chosen(0, 0);
+            return;
+        }
+        // \0 separated, plus the final terminator
+        // stringToNewUTF8 encodes each \0 as a 0 byte
+        _pwweb_on_files_chosen(stringToNewUTF8(paths.join("\0")), paths.length);
+    });
+    input.click();
+});
+// clang-format on
+
+bool pw_choose_file(const struct PWChooseFileArgs* args)
+{
+    PW_ASSERT(args->callback);
+    // Browsers have no save dialog, and folder picking can't give us real paths. Callers never ask for either on web
+    if (args->is_save || args->is_folder)
+        return false;
+    // A dialog is already open. Its cancel or change event hasn't come back yet
+    if (g_pwweb.choose_file_callback)
+        return false;
+
+    // accept=".json,.wav"
+    char accept[512] = {0};
+    {
+        size_t n = 0;
+        for (uint32_t i = 0; i < args->num_extensions; i++)
+        {
+            const char*  ext = args->extension_types[i];
+            const size_t len = strlen(ext);
+            if (n + len + 2 >= sizeof(accept))
+                break;
+            if (n)
+                accept[n++] = ',';
+            accept[n++] = '.';
+            memcpy(accept + n, ext, len);
+            n += len;
+        }
+        accept[n] = 0;
+    }
+
+    char folder[64];
+    snprintf(folder, sizeof(folder), "/tmp/pw_choose_file/%u", g_pwweb.choose_file_count);
+    g_pwweb.choose_file_count++;
+
+    g_pwweb.choose_file_callback = args->callback;
+    g_pwweb.choose_file_data     = args->callback_data;
+    pwweb_open_file_input(accept, args->multiselect, folder);
+    return true;
+}
 
 void* cplug_createGUI(CplugHostContext* host_ctx, void* userPlugin)
 {
