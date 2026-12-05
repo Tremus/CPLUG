@@ -275,6 +275,13 @@ void*    pw_get_vulkan_render_finished_semaphore(void* pw);
 
 #endif // PW_VULKAN
 
+#if defined(PW_WGPU) && defined(__EMSCRIPTEN__)
+
+void* pw_get_wgpu_device(void* pw);      // WGPUDevice, shared by all windows
+void* pw_get_wgpu_render_view(void* pw); // WGPUTextureView
+
+#endif // PW_WGPU
+
 // BONUS UTILITIES API
 
 // Returns HWND or NSView

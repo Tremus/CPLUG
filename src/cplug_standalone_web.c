@@ -1,7 +1,7 @@
 /* Released into the public domain by Tré Dudman - 2026
  * For licensing and more info see https://github.com/Tremus/CPLUG */
 
-// This is a stub. It creates the plugin, but no GUI and no audio yet
+// Creates the plugin and its GUI. No audio yet
 // Emscripten. The page's main thread runs the GUI; audio will run in an AudioWorklet
 
 #include <cplug.h>
@@ -44,7 +44,7 @@ int main(int argc, char** argv)
     g_app.plugin = cplug_createPlugin(&host);
     if (g_app.plugin)
     {
-        // Returns NULL until the window exists. The GUI will be created once the WebGPU device is ready
+        // Returns at once. The window requests a WebGPU device, and creates the GUI when the device arrives
         g_app.gui = cplug_createGUI(&host, g_app.plugin);
     }
     // Returning from main keeps the runtime alive (EXIT_RUNTIME is off), so the plugin lives as long as the page
