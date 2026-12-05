@@ -382,8 +382,8 @@ enum PWCursorType
 // clang-format off
 // NOTE: Virtual keys values are a mirror of that found in the OS headers.
 // Values between Windows and macOS are different
-// Linux reuses the Windows values
-#if defined(_WIN32) || defined(__linux__)
+// The web reuses the Windows values: the browser's legacy KeyboardEvent.keyCode is defined as the Windows VK code
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
 // https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
 enum PWVirtualKey
 {
@@ -499,6 +499,118 @@ enum PWVirtualKey
 
     PW_KEY_PLAY = 0xFA,
     PW_KEY_ZOOM = 0xFB,
+};
+#elif defined(__linux__)
+// X11 keysyms (X11/keysymdef.h, XF86keysym.h). Wayland's xkb keysyms use the same values
+enum PWVirtualKey
+{
+    PW_KEY_BACKSPACE = 0xFF08,
+    PW_KEY_TAB       = 0xFF09,
+    PW_KEY_CLEAR     = 0xFF0B,
+    PW_KEY_ENTER     = 0xFF0D,
+
+    PW_KEY_PLATFORM_ENTER  = PW_KEY_ENTER,
+    PW_KEY_PLATFORM_RETURN = PW_KEY_ENTER,
+
+    PW_KEY_SPACEBAR    = 0x20,
+    PW_KEY_HOME        = 0xFF50,
+    PW_KEY_ARROW_LEFT  = 0xFF51,
+    PW_KEY_ARROW_UP    = 0xFF52,
+    PW_KEY_ARROW_RIGHT = 0xFF53,
+    PW_KEY_ARROW_DOWN  = 0xFF54,
+    PW_KEY_PAGE_UP     = 0xFF55,
+    PW_KEY_PAGE_DOWN   = 0xFF56,
+    PW_KEY_END         = 0xFF57,
+    PW_KEY_INSERT      = 0xFF63,
+    PW_KEY_DELETE      = 0xFFFF, // DEL, not to be confused with backspace
+
+    PW_KEY_0 = 0x30,
+    PW_KEY_1,
+    PW_KEY_2,
+    PW_KEY_3,
+    PW_KEY_4,
+    PW_KEY_5,
+    PW_KEY_6,
+    PW_KEY_7,
+    PW_KEY_8,
+    PW_KEY_9,
+
+    // Lowercase: the unshifted keysym
+    PW_KEY_A = 0x61,
+    PW_KEY_B,
+    PW_KEY_C,
+    PW_KEY_D,
+    PW_KEY_E,
+    PW_KEY_F,
+    PW_KEY_G,
+    PW_KEY_H,
+    PW_KEY_I,
+    PW_KEY_J,
+    PW_KEY_K,
+    PW_KEY_L,
+    PW_KEY_M,
+    PW_KEY_N,
+    PW_KEY_O,
+    PW_KEY_P,
+    PW_KEY_Q,
+    PW_KEY_R,
+    PW_KEY_S,
+    PW_KEY_T,
+    PW_KEY_U,
+    PW_KEY_V,
+    PW_KEY_W,
+    PW_KEY_X,
+    PW_KEY_Y,
+    PW_KEY_Z,
+
+    PW_KEY_F1 = 0xFFBE,
+    PW_KEY_F2,
+    PW_KEY_F3,
+    PW_KEY_F4,
+    PW_KEY_F5,
+    PW_KEY_F6,
+    PW_KEY_F7,
+    PW_KEY_F8,
+    PW_KEY_F9,
+    PW_KEY_F10,
+    PW_KEY_F11,
+    PW_KEY_F12,
+    PW_KEY_F13,
+    PW_KEY_F14,
+    PW_KEY_F15,
+    PW_KEY_F16,
+    PW_KEY_F17,
+    PW_KEY_F18,
+    PW_KEY_F19,
+    PW_KEY_F20,
+    PW_KEY_F21,
+    PW_KEY_F22,
+    PW_KEY_F23,
+    PW_KEY_F24,
+
+    PW_KEY_SHIFT_LEFT  = 0xFFE1,
+    PW_KEY_SHIFT_RIGHT = 0xFFE2,
+    PW_KEY_CTRL_LEFT   = 0xFFE3,
+    PW_KEY_CTRL_RIGHT  = 0xFFE4,
+    PW_KEY_ALT_LEFT    = 0xFFE9,
+    PW_KEY_ALT_RIGHT   = 0xFFEA,
+
+    PW_KEY_MEDIA_PLAY_PAUSE = 0x1008FF14,
+    PW_KEY_MEDIA_STOP       = 0x1008FF15,
+    PW_KEY_MEDIA_PREV       = 0x1008FF16,
+    PW_KEY_MEDIA_NEXT       = 0x1008FF17,
+
+    PW_KEY_OEM_1  = 0x3B, // ;:
+    PW_KEY_PLUS   = 0x3D, // =+
+    PW_KEY_COMMA  = 0x2C, // ,<
+    PW_KEY_MINUS  = 0x2D, // -_
+    PW_KEY_PERIOD = 0x2E, // .>
+    PW_KEY_OEM_2  = 0x2F, // /?
+    PW_KEY_OEM_3  = 0x60, // `~
+    PW_KEY_OEM_4  = 0x5B, // [{
+    PW_KEY_OEM_5  = 0x5C, // \|
+    PW_KEY_OEM_6  = 0x5D, // ]}
+    PW_KEY_OEM_7  = 0x27, // '"
 };
 #elif defined(__APPLE__)
 // Virtual key codes were found here:
@@ -646,7 +758,8 @@ enum
     // See: [NSEvent isDirectionInvertedFromDevice]
     PW_MOD_INVERTED_SCROLL = 1 << 9,
 
-#if defined(_WIN32) || defined(__linux__)
+// On the web, the window sets PW_MOD_KEY_CTRL from Cmd when the browser runs on a Mac
+#if defined(_WIN32) || defined(__linux__) || defined(__EMSCRIPTEN__)
     PW_MOD_PLATFORM_KEY_CTRL = PW_MOD_KEY_CTRL,
     PW_MOD_PLATFORM_KEY_ALT  = PW_MOD_KEY_ALT,
 #elif defined(__APPLE__)
