@@ -2,7 +2,7 @@
  * For licensing and more info see https://github.com/Tremus/CPLUG */
 
 // Emscripten + WebGPU (emdawnwebgpu: link with --use-port=emdawnwebgpu). The GUI draws into a <canvas>
-// Graphics only so far: no input, cursor, clipboard or file dialogs yet
+// Mouse, wheel, keyboard, focus and cursor work. No clipboard or file dialogs yet
 
 #include "window.h"
 
@@ -37,6 +37,9 @@ typedef struct PWWebWindow
     uint32_t width, height; // CSS pixels
     double   dpr;           // Device pixels per CSS pixel. The surface is width*dpr x height*dpr
     long     raf_id;
+
+    bool     mouse_inside; // Mouse is over the canvas
+    uint32_t buttons_down; // PW_MOD_XXX_BUTTON pressed on the canvas. The canvas holds pointer capture while any are
 } PWWebWindow;
 
 enum PWWebDeviceState
@@ -58,6 +61,8 @@ static struct
     WGPUDevice   device;
 
     PWWebWindow* windows[PW_WEB_MAX_WINDOWS];
+
+    bool is_mac; // Cmd is the platform ctrl key
 } g_pwweb;
 
 // clang-format off
@@ -140,9 +145,346 @@ static bool pwweb_frame(double time, void* user)
     return false;
 }
 
+// Pointer Events with pointer capture, like SetCapture on Windows. Scopes all mouse events to our canvas while a button
+// is held. Other elements on the page get no hover until the button is released.
+// Mouse, pen and the first touch all arrive here. Extra touches are ignored
+// event_type: 0 down, 1 up, 2 move, 3 enter, 4 leave. button: 0 left, 1 middle, 2 right, -1 none
+// clang-format off
+EM_JS(void, pwweb_set_pointer_listeners, (const char* selector, void* pw, int on), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    if (canvas.pwwebPointer)
+    {
+        for (const [ name, fn ] of canvas.pwwebPointer)
+            canvas.removeEventListener(name, fn);
+        canvas.pwwebPointer = null;
+    }
+    if (!on)
+        return;
+
+    const send = (type, e, button) => {
+        const r    = canvas.getBoundingClientRect();
+        _pwweb_on_pointer(
+            pw, type, e.clientX - r.left, e.clientY - r.top, button, e.buttons,
+            e.ctrlKey, e.shiftKey, e.altKey, e.metaKey, e.timeStamp);
+    };
+    // MouseEvent.button index → MouseEvent.buttons bit
+    const button_bit = [ 1, 4, 2 ];
+
+    const listeners = [
+        [
+            "pointerdown",
+            (e) => {
+                if (!e.isPrimary)
+                    return;
+                canvas.setPointerCapture(e.pointerId);
+                // Stops the compatibility mouse events, so no text selection or middle click autoscroll
+                e.preventDefault();
+                send(0, e, e.button);
+            }
+        ],
+        [
+            "pointermove",
+            (e) => {
+                if (!e.isPrimary)
+                    return;
+                // Pressing or releasing a second button while one is held is a move with e.button set
+                if (e.button >= 0 && e.button <= 2)
+                    send((e.buttons & button_bit[e.button]) ? 0 : 1, e, e.button);
+                else
+                    send(2, e, -1);
+            }
+        ],
+        [ "pointerup", (e) => { if (e.isPrimary) send(1, e, e.button); } ],
+        // The browser took the pointer (eg. a touch turned into a scroll). Release every button
+        [ "pointercancel", (e) => { if (e.isPrimary) send(1, e, -1); } ],
+        [ "pointerenter", (e) => { if (e.isPrimary) send(3, e, -1); } ],
+        [ "pointerleave", (e) => { if (e.isPrimary) send(4, e, -1); } ],
+    ];
+    for (const [ name, fn ] of listeners)
+        canvas.addEventListener(name, fn);
+    canvas.pwwebPointer = listeners;
+});
+// Focusable, so it receives key events. No context menu, so right clicks reach the GUI
+EM_JS(void, pwweb_init_canvas, (const char* selector), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    canvas.tabIndex = 0;
+    canvas.style.outline = "none";
+    // Touches go to the GUI instead of scrolling or zooming the page
+    canvas.style.touchAction = "none";
+    if (!canvas.pwwebNoContextMenu)
+    {
+        canvas.pwwebNoContextMenu = true;
+        canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    }
+});
+EM_JS(int, pwweb_is_mac, (void), { return navigator.platform.indexOf("Mac") >= 0 ? 1 : 0; });
+EM_JS(void, pwweb_focus_canvas, (const char* selector, int focus), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    if (focus)
+        canvas.focus({preventScroll : true});
+    else
+        canvas.blur();
+});
+EM_JS(int, pwweb_canvas_has_focus, (const char* selector), {
+    return document.activeElement === document.querySelector(UTF8ToString(selector)) ? 1 : 0;
+});
+EM_JS(void, pwweb_set_cursor, (const char* selector, const char* cursor), {
+    document.querySelector(UTF8ToString(selector)).style.cursor = UTF8ToString(cursor);
+});
+// clang-format on
+
+static uint32_t pwweb_build_key_modifiers(bool ctrl, bool shift, bool alt, bool meta)
+{
+    uint32_t mods = 0;
+    // On a Mac, Cmd is the platform ctrl key (PW_MOD_PLATFORM_KEY_CTRL == PW_MOD_KEY_CTRL on web), and Control is
+    // passed on as PW_MOD_KEY_CMD so it isn't lost
+    if (g_pwweb.is_mac)
+    {
+        if (meta)
+            mods |= PW_MOD_KEY_CTRL;
+        if (ctrl)
+            mods |= PW_MOD_KEY_CMD;
+    }
+    else if (ctrl)
+        mods |= PW_MOD_KEY_CTRL;
+    if (shift)
+        mods |= PW_MOD_KEY_SHIFT;
+    if (alt)
+        mods |= PW_MOD_KEY_ALT;
+    return mods;
+}
+
+static uint32_t pwweb_mouse_modifiers(const EmscriptenMouseEvent* me)
+{
+    uint32_t mods = pwweb_build_key_modifiers(me->ctrlKey, me->shiftKey, me->altKey, me->metaKey);
+    // MouseEvent.buttons: 1 left, 2 right, 4 middle. Same bits as PW_MOD_XXX_BUTTON
+    mods |= (uint32_t)me->buttons & (PW_MOD_LEFT_BUTTON | PW_MOD_RIGHT_BUTTON | PW_MOD_MIDDLE_BUTTON);
+    return mods;
+}
+
+// PointerEvent.buttons is passed straight through as PW_MOD_XXX_BUTTON
+_Static_assert(PW_MOD_LEFT_BUTTON == 1 && PW_MOD_RIGHT_BUTTON == 2 && PW_MOD_MIDDLE_BUTTON == 4, "DOM buttons bits");
+
+// Called from the pointer listeners in pwweb_set_pointer_listeners
+EMSCRIPTEN_KEEPALIVE void pwweb_on_pointer(
+    PWWebWindow* pw,
+    int          event_type,
+    double       x,
+    double       y,
+    int          button,
+    int          buttons,
+    bool         ctrl,
+    bool         shift,
+    bool         alt,
+    bool         meta,
+    double       ms)
+{
+    if (!pw->gui)
+        return;
+
+    const uint32_t button_mask  = PW_MOD_LEFT_BUTTON | PW_MOD_RIGHT_BUTTON | PW_MOD_MIDDLE_BUTTON;
+    uint32_t       mods         = pwweb_build_key_modifiers(ctrl, shift, alt, meta);
+    mods                       |= (uint32_t)buttons & button_mask;
+
+    PWEvent e = {
+        .gui                            = pw->gui,
+        .mouse.x                        = (float)x,
+        .mouse.y                        = (float)y,
+        .mouse.modifiers                = mods,
+        .mouse.time_ms                  = (uint32_t)ms,
+        .mouse.double_click_interval_ms = 500, // Browsers don't expose the OS setting. 500ms is the Windows default
+    };
+
+    // PointerEvent.button: 0 left, 1 middle, 2 right. -1 on release means every held button (pointercancel)
+    uint32_t released = 0;
+    if (event_type == 0 || event_type == 1)
+    {
+        uint32_t bit = 0;
+        if (button == 0)
+            bit = PW_MOD_LEFT_BUTTON;
+        else if (button == 1)
+            bit = PW_MOD_MIDDLE_BUTTON;
+        else if (button == 2)
+            bit = PW_MOD_RIGHT_BUTTON;
+        else if (event_type == 1)
+            bit = pw->buttons_down;
+
+        if (event_type == 0 && bit)
+        {
+            pw->buttons_down  |= bit;
+            e.mouse.modifiers |= bit;
+            e.type             = bit == PW_MOD_LEFT_BUTTON    ? PW_EVENT_MOUSE_LEFT_DOWN
+                                 : bit == PW_MOD_RIGHT_BUTTON ? PW_EVENT_MOUSE_RIGHT_DOWN
+                                                              : PW_EVENT_MOUSE_MIDDLE_DOWN;
+            pwweb_focus_canvas(PW_WEB_CANVAS_SELECTOR, 1); // preventDefault on pointerdown stops the browser doing it
+            pw_event(&e);
+        }
+        if (event_type == 1)
+            released = bit & pw->buttons_down;
+    }
+    else if (event_type == 2)
+    {
+        e.type = PW_EVENT_MOUSE_MOVE;
+        pw_event(&e);
+    }
+    else if (event_type == 3 && !pw->mouse_inside)
+    {
+        e.type           = PW_EVENT_MOUSE_ENTER;
+        pw->mouse_inside = true;
+        pw_event(&e);
+    }
+
+    // One up event per released button
+    const uint32_t order[] = {PW_MOD_LEFT_BUTTON, PW_MOD_RIGHT_BUTTON, PW_MOD_MIDDLE_BUTTON};
+    for (int i = 0; i < 3; i++)
+    {
+        const uint32_t bit = order[i];
+        if ((released & bit) == 0)
+            continue;
+        pw->buttons_down  &= ~bit;
+        e.mouse.modifiers &= ~bit;
+        e.type             = bit == PW_MOD_LEFT_BUTTON    ? PW_EVENT_MOUSE_LEFT_UP
+                             : bit == PW_MOD_RIGHT_BUTTON ? PW_EVENT_MOUSE_RIGHT_UP
+                                                          : PW_EVENT_MOUSE_MIDDLE_UP;
+        pw_event(&e);
+    }
+
+    // Capture holds back pointerleave until the release. Browsers differ on whether it comes straight after the
+    // release or on the next move, so a release outside the canvas sends the exit itself. GUIs treat an exit as
+    // losing the mouse and cancel any drag, so never send one while a button is down
+    const bool is_inside = x >= 0 && y >= 0 && x < (double)pw->width && y < (double)pw->height;
+    const bool exited    = event_type == 4 || (event_type == 1 && !is_inside);
+    if (exited && pw->mouse_inside && !pw->buttons_down)
+    {
+        e.type           = PW_EVENT_MOUSE_EXIT;
+        pw->mouse_inside = false;
+        pw_event(&e);
+    }
+}
+
+static bool pwweb_on_wheel(int event_type, const EmscriptenWheelEvent* we, void* user)
+{
+    PWWebWindow* pw = user;
+    if (!pw->gui)
+        return false;
+
+    // Windows' WM_MOUSEWHEEL units: 120 per notch, positive is away from the user. DOM deltas are positive down/right.
+    // A notch is ~100px in pixel mode (Chrome, Safari), 3 lines in line mode (Firefox).
+    // Touchpads also arrive in pixel mode, and the browser doesn't say which device sent the event
+    double scale = 1.2;
+    if (we->deltaMode == DOM_DELTA_LINE)
+        scale = 40;
+    else if (we->deltaMode == DOM_DELTA_PAGE)
+        scale = 120;
+
+    PWEvent e = {
+        .type                           = PW_EVENT_MOUSE_WHEEL,
+        .gui                            = pw->gui,
+        .mouse.x                        = (float)(-we->deltaX * scale),
+        .mouse.y                        = (float)(-we->deltaY * scale),
+        .mouse.modifiers                = pwweb_mouse_modifiers(&we->mouse),
+        .mouse.time_ms                  = (uint32_t)we->mouse.timestamp,
+        .mouse.double_click_interval_ms = 500,
+    };
+    pw_event(&e);
+    // Stop the page scrolling (or zooming, on ctrl+wheel and trackpad pinch) under the canvas
+    return true;
+}
+
+static bool pwweb_on_key(int event_type, const EmscriptenKeyboardEvent* ke, void* user)
+{
+    PWWebWindow* pw = user;
+    if (!pw->gui)
+        return false;
+
+    const uint32_t mods = pwweb_build_key_modifiers(ke->ctrlKey, ke->shiftKey, ke->altKey, ke->metaKey) |
+                          (ke->repeat ? PW_MOD_KEY_REPEAT : 0);
+
+    // KeyboardEvent.keyCode is the Windows VK code, except for a few punctuation keys in Firefox
+    uint32_t key = ke->keyCode;
+    if (key == 59)
+        key = PW_KEY_OEM_1;
+    else if (key == 61)
+        key = PW_KEY_PLUS;
+    else if (key == 173)
+        key = PW_KEY_MINUS;
+
+    PWEvent e = {
+        .type            = event_type == EMSCRIPTEN_EVENT_KEYDOWN ? PW_EVENT_KEY_DOWN : PW_EVENT_KEY_UP,
+        .gui             = pw->gui,
+        .key.virtual_key = (enum PWVirtualKey)key,
+        .key.modifiers   = mods,
+    };
+    bool consumed = pw_event(&e);
+
+    // KeyboardEvent.key is the produced character when it's one code point, and a name ("Enter", "ArrowLeft") when
+    // it isn't. Shortcuts with ctrl or cmd aren't text, as on the desktop
+    const bool platform_shortcut = ke->ctrlKey || ke->metaKey;
+    if (event_type == EMSCRIPTEN_EVENT_KEYDOWN && !platform_shortcut)
+    {
+        const unsigned char* k   = (const unsigned char*)ke->key;
+        int                  len = 0;
+        if (k[0] < 0x80)
+            len = 1;
+        else if ((k[0] & 0xE0) == 0xC0)
+            len = 2;
+        else if ((k[0] & 0xF0) == 0xE0)
+            len = 3;
+        else if ((k[0] & 0xF8) == 0xF0)
+            len = 4;
+
+        const bool single_char = k[0] >= 0x20 && k[0] != 0x7F && len > 0 && k[len] == 0;
+        if (single_char)
+        {
+            // UTF-8 bytes packed into the int, as on Windows and macOS
+            PWEvent te = {
+                .type           = PW_EVENT_TEXT,
+                .gui            = pw->gui,
+                .text.modifiers = mods,
+            };
+            memcpy(&te.text.codepoint, k, len);
+            bool text_consumed  = pw_event(&te);
+            consumed           |= text_consumed;
+        }
+    }
+
+    // Leave copy, cut and paste to the browser so its clipboard events still fire
+    if (platform_shortcut && (key == PW_KEY_C || key == PW_KEY_V || key == PW_KEY_X))
+        return false;
+    return consumed;
+}
+
+static bool pwweb_on_blur(int event_type, const EmscriptenFocusEvent* fe, void* user)
+{
+    PWWebWindow* pw = user;
+    if (!pw->gui)
+        return false;
+
+    PWEvent e = {.type = PW_EVENT_KEY_FOCUS_LOST, .gui = pw->gui};
+    pw_event(&e);
+    return false;
+}
+
+static void pwweb_set_input_callbacks(PWWebWindow* pw, bool on)
+{
+    const char* canvas = PW_WEB_CANVAS_SELECTOR;
+    void*       user   = on ? pw : NULL;
+
+    pwweb_set_pointer_listeners(canvas, pw, on);
+
+    emscripten_set_wheel_callback(canvas, user, false, on ? pwweb_on_wheel : NULL);
+
+    em_key_callback_func key = on ? pwweb_on_key : NULL;
+    emscripten_set_keydown_callback(canvas, user, false, key);
+    emscripten_set_keyup_callback(canvas, user, false, key);
+
+    emscripten_set_blur_callback(canvas, user, false, on ? pwweb_on_blur : NULL);
+}
+
 static void pwweb_open_window(PWWebWindow* pw)
 {
-    WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas_source = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
+    WGPUEmscriptenSurfaceSourceCanvasHTMLSelector canvas_source =
+        WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
     canvas_source.selector = (WGPUStringView){PW_WEB_CANVAS_SELECTOR, WGPU_STRLEN};
 
     WGPUSurfaceDescriptor surface_desc = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -156,11 +498,14 @@ static void pwweb_open_window(PWWebWindow* pw)
     pw->gui = pw_create_gui(pw->plugin, pw);
     PW_ASSERT(pw->gui);
 
+    pwweb_init_canvas(PW_WEB_CANVAS_SELECTOR);
+    pwweb_set_input_callbacks(pw, true);
+
     pw->raf_id = emscripten_request_animation_frame(pwweb_frame, pw);
 }
 
 static void pwweb_on_device_lost(
-    WGPUDevice const*   device,
+    WGPUDevice const*    device,
     WGPUDeviceLostReason reason,
     WGPUStringView       message,
     void*                userdata1,
@@ -230,10 +575,10 @@ static void pwweb_on_adapter(
     }
     g_pwweb.adapter = adapter;
 
-    WGPUDeviceDescriptor desc                  = WGPU_DEVICE_DESCRIPTOR_INIT;
-    desc.deviceLostCallbackInfo.mode           = WGPUCallbackMode_AllowSpontaneous;
-    desc.deviceLostCallbackInfo.callback       = pwweb_on_device_lost;
-    desc.uncapturedErrorCallbackInfo.callback  = pwweb_on_uncaptured_error;
+    WGPUDeviceDescriptor desc                 = WGPU_DEVICE_DESCRIPTOR_INIT;
+    desc.deviceLostCallbackInfo.mode          = WGPUCallbackMode_AllowSpontaneous;
+    desc.deviceLostCallbackInfo.callback      = pwweb_on_device_lost;
+    desc.uncapturedErrorCallbackInfo.callback = pwweb_on_uncaptured_error;
 
     WGPURequestDeviceCallbackInfo callback_info = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     callback_info.mode                          = WGPUCallbackMode_AllowSpontaneous;
@@ -244,6 +589,7 @@ static void pwweb_on_adapter(
 static void pwweb_request_device(void)
 {
     g_pwweb.state    = PW_WEB_DEVICE_PENDING;
+    g_pwweb.is_mac   = pwweb_is_mac();
     g_pwweb.instance = wgpuCreateInstance(NULL);
     if (!g_pwweb.instance)
     {
@@ -265,9 +611,9 @@ void* pw_get_wgpu_render_view(void* _pw)
 }
 
 void* pw_get_native_window(void* pw) { return (void*)PW_WEB_CANVAS_SELECTOR; }
-void  pw_get_keyboard_focus(void* pw) {}
-bool  pw_check_keyboard_focus(const void* pw) { return false; }
-void  pw_release_keyboard_focus(void* pw) {}
+void  pw_get_keyboard_focus(void* pw) { pwweb_focus_canvas(PW_WEB_CANVAS_SELECTOR, 1); }
+bool  pw_check_keyboard_focus(const void* pw) { return pwweb_canvas_has_focus(PW_WEB_CANVAS_SELECTOR) != 0; }
+void  pw_release_keyboard_focus(void* pw) { pwweb_focus_canvas(PW_WEB_CANVAS_SELECTOR, 0); }
 void  pw_get_screen_size(uint32_t* width, uint32_t* height)
 {
     *width  = (uint32_t)EM_ASM_INT({ return screen.width; });
@@ -286,7 +632,28 @@ void pw_set_clipboard_text(void* pw, const char* text) {}
 bool pw_get_clipboard_text(void* pw, char** out, size_t* len) { return false; }
 void pw_free_clipboard_text(char* ptr) {}
 
-void pw_set_mouse_cursor(void* pw, enum PWCursorType type) {}
+void pw_set_mouse_cursor(void* pw, enum PWCursorType type)
+{
+    // CSS cursor names
+    static const char* const names[] = {
+        [PW_CURSOR_ARROW]          = "default",
+        [PW_CURSOR_IBEAM]          = "text",
+        [PW_CURSOR_NO]             = "not-allowed",
+        [PW_CURSOR_CROSS]          = "crosshair",
+        [PW_CURSOR_ARROW_DRAG]     = "copy",
+        [PW_CURSOR_HAND_POINT]     = "pointer",
+        [PW_CURSOR_HAND_DRAGGABLE] = "grab",
+        [PW_CURSOR_HAND_DRAGGING]  = "grabbing",
+        [PW_CURSOR_RESIZE_WE]      = "ew-resize",
+        [PW_CURSOR_RESIZE_NS]      = "ns-resize",
+        [PW_CURSOR_RESIZE_NESW]    = "nesw-resize",
+        [PW_CURSOR_RESIZE_NWSE]    = "nwse-resize",
+    };
+    const char* name = "default";
+    if ((unsigned)type < sizeof(names) / sizeof(names[0]) && names[type])
+        name = names[type];
+    pwweb_set_cursor(PW_WEB_CANVAS_SELECTOR, name);
+}
 void pw_beep() {}
 
 void pw_drag_files(void* pw, const char* const* paths, uint32_t num_paths) {}
@@ -334,6 +701,7 @@ void cplug_destroyGUI(void* userGUI)
 
     if (pw->gui)
     {
+        pwweb_set_input_callbacks(pw, false);
         emscripten_cancel_animation_frame(pw->raf_id);
         pw_destroy_gui(pw->gui);
         wgpuSurfaceUnconfigure(pw->surface);

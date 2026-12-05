@@ -20,6 +20,8 @@ bool Cplug_HostContext_GetHostName(CplugHostContext* ctx, char* buf, size_t bufl
     snprintf(buf, buflen, "CPLUG Standalone Web");
     return true;
 }
+// A page can't resize the browser window, and the canvas size belongs to the GUI, so there's nothing to request.
+// Always refuses. GUIs should hide their resize controls on the web
 bool Cplug_HostContext_RequestResize(CplugHostContext* ctx, uint32_t width, uint32_t height) { return false; }
 bool Cplug_HostContext_RegisterTimer(CplugHostContext* ctx, uint32_t periodMs, uint32_t* timerId) { return false; }
 void Cplug_HostContext_UnregisterTimer(CplugHostContext* ctx, uint32_t timerId) {}

@@ -95,6 +95,7 @@ struct CplugHostContext
     bool (*getHostName)(CplugHostContext* ctx, char* buf, size_t buflen);
 
     // Ask permission from host to resize your area to specified w/h within their window
+    // Not available on web
     bool (*requestResize)(CplugHostContext* ctx, uint32_t width, uint32_t height);
 
     // Linux only zone. I'm still learning how this works myself...
