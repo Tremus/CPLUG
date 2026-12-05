@@ -17,7 +17,7 @@
 #endif
 
 #ifndef PW_WEB_MAX_WINDOWS
-#define PW_WEB_MAX_WINDOWS 8
+#define PW_WEB_MAX_WINDOWS 32
 #endif
 
 // The browser picks the swapchain format from this list. RGBA8 is always allowed, so GUIs can share one pixel format
