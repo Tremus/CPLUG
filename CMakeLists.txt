@@ -1,7 +1,7 @@
 # This file is for building the example project ONLY. It's not meant to be a module included as a subdirectory.
 # If you're interested using CMake to build your plugins, read the code here, then copy/paste and modify it in
 # your own projects. It's easy!
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.16)
 project(cplug_example
     VERSION 1.0.0
     DESCRIPTION "Example plugin using CPLUG"
@@ -48,7 +48,8 @@ if (WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()
 
-if (UNIX AND NOT APPLE)
+# Emscripten's toolchain also sets UNIX, so every EMSCRIPTEN check comes before a UNIX one
+if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
     # An ELF .so exports everything by default, and our symbols could interpose another plugin's in the same host
     add_compile_options(-fvisibility=hidden)
     # Fail at link time instead of when the host dlopens the plugin
@@ -173,6 +174,8 @@ elseif(WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_BINARY_DIR}\\${CMAKE_BUILD_TYPE}\\${PROJECT_NAME}_plugin.dll" "%LOCALAPPDATA%\\Programs\\Common\\CLAP\\${PROJECT_NAME}.clap"
             )
     endif() # MSVC
+elseif(EMSCRIPTEN)
+    # Web is standalone only
 elseif(UNIX)
     add_library(${PROJECT_NAME}_plugin MODULE
         example/example.c
@@ -218,10 +221,74 @@ elseif (APPLE)
 
     file(TOUCH_NOCREATE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.app/Contents/PkgInfo")
     file(WRITE "${CMAKE_BINARY_DIR}/${CMAKE_BUILD_TYPE}/${PROJECT_NAME}.app/Contents/PkgInfo" "APPL????")
+elseif (EMSCRIPTEN)
+    add_executable(${PROJECT_NAME}_app src/cplug_standalone_web.c example/example.c)
+    set_target_properties(${PROJECT_NAME}_app PROPERTIES SUFFIX ".html")
+    # -pthread turns on wasm atomics and shared memory. The AudioWorklet runs on the same wasm module and memory as
+    # the main thread, so cplug's atomics must be real ones. It needs a cross-origin isolated page (COOP/COEP)
+    target_compile_options(${PROJECT_NAME}_app PRIVATE -pthread)
+    target_link_options(${PROJECT_NAME}_app PRIVATE
+        -pthread
+        -sAUDIO_WORKLET
+        -sWASM_WORKERS
+        -sALLOW_MEMORY_GROWTH=1
+        )
+    # Keep DWARF symbols in the .wasm, so Chrome's DevTools can show C source, call stacks, locals, etc
+    if (CMAKE_BUILD_TYPE MATCHES Debug)
+        target_compile_options(${PROJECT_NAME}_app PRIVATE -g)
+        target_link_options(${PROJECT_NAME}_app PRIVATE -g)
+    endif()
 elseif (UNIX)
     add_executable(${PROJECT_NAME}_app src/cplug_standalone_linux.c example/example.c)
     # dl for libjack, which is loaded at runtime
     target_link_libraries(${PROJECT_NAME}_app PRIVATE ${XCB_LIBRARY} m ${CMAKE_DL_LIBS})
+endif()
+
+# ██╗    ██╗███████╗██████╗
+# ██║    ██║██╔════╝██╔══██╗
+# ██║ █╗ ██║█████╗  ██████╔╝
+# ██║███╗██║██╔══╝  ██╔══██╗
+# ╚███╔███╔╝███████╗██████╔╝
+#  ╚══╝╚══╝ ╚══════╝╚═════╝
+
+if (NOT EMSCRIPTEN)
+    if (CMAKE_BUILD_TYPE MATCHES Debug)
+        set(WEB_PRESET WasmDebug)
+        set(WEB_CONFIG Debug)
+    else()
+        set(WEB_PRESET WasmRelease)
+        set(WEB_CONFIG Release)
+    endif()
+    set(WEB_BUILD_DIR "${PROJECT_SOURCE_DIR}/build/${WEB_PRESET}")
+
+    if (DEFINED ENV{EMSDK})
+        add_custom_command(
+            OUTPUT "${WEB_BUILD_DIR}/CMakeCache.txt"
+            COMMAND ${CMAKE_COMMAND} --preset ${WEB_PRESET}
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+            USES_TERMINAL
+            VERBATIM)
+        add_custom_target(${PROJECT_NAME}_web_build
+            COMMAND ${CMAKE_COMMAND} --build --preset ${WEB_PRESET} --target ${PROJECT_NAME}_app
+            DEPENDS "${WEB_BUILD_DIR}/CMakeCache.txt"
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+            USES_TERMINAL
+            VERBATIM)
+    else()
+        add_custom_target(${PROJECT_NAME}_web_build
+            COMMAND ${CMAKE_COMMAND} -E echo "EMSDK isn't set, so the web build can't run. Run emsdk_env in the shell that starts VS Code (or set EMSDK in CMake Tools' cmake.environment), then reconfigure"
+            COMMAND ${CMAKE_COMMAND} -E false
+            VERBATIM)
+    endif()
+
+    add_executable(${PROJECT_NAME}_web example/web_server.c)
+    target_compile_definitions(${PROJECT_NAME}_web PRIVATE
+        WEB_SERVE_ROOT="${WEB_BUILD_DIR}/${WEB_CONFIG}"
+        WEB_SERVE_PAGE="${PROJECT_NAME}_app.html")
+    if (WIN32)
+        target_link_libraries(${PROJECT_NAME}_web PRIVATE ws2_32)
+    endif()
+    add_dependencies(${PROJECT_NAME}_web ${PROJECT_NAME}_web_build)
 endif()
 
 
@@ -284,7 +351,7 @@ if (APPLE)
     )
 elseif (WIN32)
     add_executable(test_compile_cpp WIN32 test_compile.cpp)
-else()
+elseif (NOT EMSCRIPTEN)
     # Compile only: on Linux test_compile.cpp has no example.c to link against
     add_library(test_compile_cpp OBJECT test_compile.cpp)
     # char16_t in the VST3 code needs C++11

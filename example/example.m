@@ -166,7 +166,8 @@ void* cplug_createGUI(CplugHostContext* ctx, void* userPlugin)
     gui->window = wrapper;
     gui->width  = GUI_DEFAULT_WIDTH;
     gui->height = GUI_DEFAULT_HEIGHT;
-    gui->img    = (uint32_t*)realloc(gui->img, gui->width * gui->height * sizeof(*gui->img));
+    gui->scale  = 1;
+    gui->img    =(uint32_t*)realloc(gui->img, gui->width * gui->height * sizeof(*gui->img));
 
     memcpy(gui->plugin->paramValuesMain, gui->plugin->paramValuesAudio, sizeof(gui->plugin->paramValuesMain));
 

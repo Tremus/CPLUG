@@ -17,6 +17,10 @@
     unsigned int newMXCSR = oldMXCSR |= 0x8040; /* set DAZ and FZ bits        */                                       \
     _mm_setcsr(newMXCSR);                       /* write the new MXCSR setting to the MXCSR */
 #define RESTORE_DENORMALS _mm_setcsr(oldMXCSR);
+#elif defined(__EMSCRIPTEN__)
+// wasm has no flush-to-zero mode. Avoid denormals in the DSP instead (eg. a tiny DC offset in feedback paths)
+#define DISABLE_DENORMALS
+#define RESTORE_DENORMALS
 #else
 #include <fenv.h>
 #if defined(__x86_64__)
@@ -607,10 +611,17 @@ typedef struct MyGUI
     bool              resizing;     // Dragging the resize corner
     uint8_t           keysDown[32]; // Bit per keycode. Auto-repeats are presses of keys already down
 #endif
+#ifdef __EMSCRIPTEN__
+    long rafId;      // The pending requestAnimationFrame, cancelled when the GUI is destroyed
+    bool needRedraw; // Set by mouse drags, cleared once the frame is drawn
+#endif
 
     uint32_t* img;
-    uint32_t  width;
+    uint32_t  width;  // img size, in physical pixels
     uint32_t  height;
+    // Physical pixels per logical pixel. drawGUI and the mouse handlers work in physical pixels, and scale the GUI's
+    // layout by this. Only the web build changes it from 1, to the browser's device pixel ratio
+    float scale;
 
     bool     mouseDragging;
     uint32_t dragParamId;
@@ -639,18 +650,23 @@ static void drawGUI(MyGUI* gui)
     const uint32_t bg_col = 0xC0C0C0;
     // const uint32_t bg_col    = 0xCF00C0;
     const uint32_t param_col = 0x0C0C0C;
+    // The parameter's box, 10 to 40 logical pixels on both axes
+    const uint32_t lo = (uint32_t)(10 * gui->scale);
+    const uint32_t hi = (uint32_t)(40 * gui->scale);
     drawRect(gui, 0, gui->width, 0, gui->height, bg_col, bg_col);
-    drawRect(gui, 10, 40, 10, 40, param_col, bg_col);
+    drawRect(gui, lo, hi, lo, hi, param_col, bg_col);
 
     double v = gui->plugin->paramValuesMain[get_param_index(gui->plugin, 'pf32')];
     v        = cplug_normaliseParameterValue(gui->plugin, 'pf32', v);
 
-    drawRect(gui, 10, 40, 10 + (uint32_t)(30.0 * (1.0 - v)), 40, param_col, param_col);
+    drawRect(gui, lo, hi, lo + (uint32_t)((hi - lo) * (1.0 - v)), hi, param_col, param_col);
 }
 
 static void handleMouseDown(MyGUI* gui, int x, int y)
 {
-    if (x >= 10 && x < 40 && y >= 10 && y < 40)
+    const int lo = (int)(10 * gui->scale);
+    const int hi = (int)(40 * gui->scale);
+    if (x >= lo && x < hi && y >= lo && y < hi)
     {
         gui->mouseDragging = true;
         gui->dragParamId   = 'pf32';
@@ -678,7 +694,8 @@ static void handleMouseMove(MyGUI* gui, int x, int y)
 {
     if (gui->mouseDragging)
     {
-        double nextValNormalised = gui->dragStartParamNormalised + (gui->dragStartY - y) * 0.01;
+        // 100 logical pixels covers the whole range
+        double nextValNormalised = gui->dragStartParamNormalised + (gui->dragStartY - y) * 0.01 / gui->scale;
         if (nextValNormalised < 0)
             nextValNormalised = 0;
         if (nextValNormalised > 1)
@@ -806,6 +823,7 @@ void* cplug_createGUI(CplugHostContext* ctx, void* userPlugin)
 
     gui->width  = GUI_DEFAULT_WIDTH;
     gui->height = GUI_DEFAULT_HEIGHT;
+    gui->scale  = 1;
     gui->img    = (uint32_t*)realloc(gui->img, gui->width * gui->height * sizeof(*gui->img));
 
     LARGE_INTEGER timenow;
@@ -1218,6 +1236,7 @@ void* cplug_createGUI(CplugHostContext* ctx, void* userPlugin)
 
     gui->width  = GUI_DEFAULT_WIDTH;
     gui->height = GUI_DEFAULT_HEIGHT;
+    gui->scale  = 1;
     gui->img    = (uint32_t*)realloc(gui->img, gui->width * gui->height * sizeof(*gui->img));
 
     // Created under the root window and reparented in cplug_setParent, like the Windows example uses the desktop
@@ -1351,6 +1370,191 @@ void cplug_onFd(void* userPlugin, int fd, uint32_t flags)
         return;
     pumpEvents(gui);
 }
+
+#elif defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#include <emscripten/html5.h>
+#include <stdlib.h>
+
+// The GUI draws into this canvas, which Emscripten's default shell page creates. There's no parent window on the web,
+// so the GUI owns the canvas. It fills the width of the canvas's parent element and scales by the device pixel ratio
+#define CANVAS_SELECTOR "#canvas"
+
+// clang-format off
+// The width the GUI should fill, in CSS pixels
+EM_JS(double, example_get_parent_width, (const char* selector), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    return canvas.parentElement.clientWidth;
+});
+
+// Copies img to the canvas. img is 0x00RRGGBB, which is B, G, R, 0 in memory. ImageData wants R, G, B, A.
+// HEAPU8 is read on every call, never kept: memory growth replaces the buffer and detaches any old view
+EM_JS(void, example_present, (const char* selector, const uint32_t* img, int width, int height), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    const ctx2d  = canvas.getContext("2d");
+    if (!canvas.exampleImage || canvas.exampleImage.width != width || canvas.exampleImage.height != height)
+        canvas.exampleImage = ctx2d.createImageData(width, height);
+    const dst = canvas.exampleImage.data;
+    const src = HEAPU8.subarray(img, img + width * height * 4);
+    for (let i = 0; i < dst.length; i += 4)
+    {
+        dst[i]     = src[i + 2];
+        dst[i + 1] = src[i + 1];
+        dst[i + 2] = src[i];
+        dst[i + 3] = 255;
+    }
+    ctx2d.putImageData(canvas.exampleImage, 0, 0);
+});
+
+// Left button only, like the Win32 GUI. Pointer capture keeps a drag going when the mouse leaves the canvas, like
+// SetCapture on Windows. type: 0 down, 1 up, 2 move. Positions are in CSS pixels from the canvas's top left
+EM_JS(void, example_set_pointer_listeners, (const char* selector, void* gui, int on), {
+    const canvas = document.querySelector(UTF8ToString(selector));
+    if (canvas.exampleListeners)
+    {
+        for (const [ name, fn ] of canvas.exampleListeners)
+            canvas.removeEventListener(name, fn);
+        canvas.exampleListeners = null;
+    }
+    if (!on)
+        return;
+
+    const send = (type, e) => {
+        const r = canvas.getBoundingClientRect();
+        _example_on_pointer(gui, type, e.clientX - r.left, e.clientY - r.top);
+    };
+    const listeners = [
+        [
+            "pointerdown",
+            (e) => {
+                if (!e.isPrimary || e.button != 0)
+                    return;
+                canvas.setPointerCapture(e.pointerId);
+                // No text selection while dragging
+                e.preventDefault();
+                send(0, e);
+            }
+        ],
+        [ "pointermove", (e) => { if (e.isPrimary) send(2, e); } ],
+        [ "pointerup", (e) => { if (e.isPrimary && e.button == 0) send(1, e); } ],
+        // The browser took the pointer, eg. a touch turned into a scroll
+        [ "pointercancel", (e) => { if (e.isPrimary) send(1, e); } ],
+    ];
+    for (const [ name, fn ] of listeners)
+        canvas.addEventListener(name, fn);
+    canvas.exampleListeners = listeners;
+    // Touches drag the parameter instead of scrolling the page
+    canvas.style.touchAction = "none";
+});
+// clang-format on
+
+EMSCRIPTEN_KEEPALIVE void example_on_pointer(MyGUI* gui, int type, double x, double y)
+{
+    // CSS pixels to physical pixels, which the mouse handlers work in
+    int px = (int)(x * gui->scale);
+    int py = (int)(y * gui->scale);
+    if (type == 0)
+    {
+        handleMouseDown(gui, px, py);
+    }
+    else if (type == 1)
+    {
+        handleMouseUp(gui);
+    }
+    else
+    {
+        handleMouseMove(gui, px, py);
+        if (gui->mouseDragging)
+            gui->needRedraw = true;
+    }
+}
+
+// Runs before each browser repaint, like the Win32 GUI's timer and WM_PAINT
+static EM_BOOL example_frame(double time, void* userData)
+{
+    MyGUI* gui = (MyGUI*)userData;
+
+    // Size. Follows the parent's width, the 16:9 ratio and the device pixel ratio, which changes with browser zoom
+    // and when the window moves to another monitor
+    {
+        double   parentWidth = example_get_parent_width(CANVAS_SELECTOR);
+        double   dpr         = emscripten_get_device_pixel_ratio();
+        uint32_t cssWidth    = (uint32_t)parentWidth;
+        uint32_t cssHeight   = cssWidth * GUI_RATIO_Y / GUI_RATIO_X;
+        cplug_checkSize(gui, &cssWidth, &cssHeight);
+
+        uint32_t width  = (uint32_t)(cssWidth * dpr + 0.5);
+        uint32_t height = (uint32_t)(cssHeight * dpr + 0.5);
+        if (width != gui->width || height != gui->height || (float)dpr != gui->scale)
+        {
+            gui->width  = width;
+            gui->height = height;
+            gui->scale  = (float)dpr;
+            gui->img    = (uint32_t*)realloc(gui->img, width * height * sizeof(*gui->img));
+            emscripten_set_canvas_element_size(CANVAS_SELECTOR, (int)width, (int)height);
+            emscripten_set_element_css_size(CANVAS_SELECTOR, cssWidth, cssHeight);
+            gui->needRedraw = true;
+        }
+    }
+
+    bool paramsChanged = tickGUI(gui);
+    if (paramsChanged || gui->needRedraw)
+    {
+        drawGUI(gui);
+        example_present(CANVAS_SELECTOR, gui->img, (int)gui->width, (int)gui->height);
+        gui->needRedraw = false;
+    }
+
+    gui->rafId = emscripten_request_animation_frame(example_frame, gui);
+    return EM_FALSE;
+}
+
+void* cplug_createGUI(CplugHostContext* ctx, void* userPlugin)
+{
+    (void)ctx;
+    MyPlugin* plugin = (MyPlugin*)userPlugin;
+    MyGUI*    gui    = (MyGUI*)malloc(sizeof(MyGUI));
+    memset(gui, 0, sizeof(*gui));
+
+    gui->plugin = plugin;
+    plugin->gui = gui;
+    // Native GUIs take the audio thread's values when they're parented. There's no parent on the web
+    memcpy(plugin->paramValuesMain, plugin->paramValuesAudio, sizeof(plugin->paramValuesMain));
+
+    // The first frame sizes the GUI, allocates img and draws
+    gui->scale = 1;
+    example_set_pointer_listeners(CANVAS_SELECTOR, gui, 1);
+    gui->rafId = emscripten_request_animation_frame(example_frame, gui);
+    return gui;
+}
+
+void cplug_destroyGUI(void* userGUI)
+{
+    MyGUI* gui       = (MyGUI*)userGUI;
+    gui->plugin->gui = NULL;
+
+    emscripten_cancel_animation_frame(gui->rafId);
+    example_set_pointer_listeners(CANVAS_SELECTOR, NULL, 0);
+    if (gui->img)
+        free(gui->img);
+    free(gui);
+}
+
+// The GUI owns the canvas, so there's nothing to parent or show
+void cplug_setParent(void* userGUI, void* newParent) {}
+void cplug_setVisible(void* userGUI, bool visible) {}
+// The scale is the browser's device pixel ratio, read every frame
+void cplug_setScaleFactor(void* userGUI, float scale) {}
+
+void cplug_getSize(void* userGUI, uint32_t* width, uint32_t* height)
+{
+    MyGUI* gui = (MyGUI*)userGUI;
+    *width     = gui->width;
+    *height    = gui->height;
+}
+
+// The size follows the page, so requests are refused
+bool cplug_setSize(void* userGUI, uint32_t width, uint32_t height) { return false; }
 
 #endif // _WIN32
 

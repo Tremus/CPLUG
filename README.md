@@ -6,9 +6,14 @@ CPLUG is a simple wrapper API for the VST3, Audio Unit v2 & CLAP plugin formats.
 
 CPLUG only provides the plumbing of wrapping plugin APIs - no extras! It is intended to be compatible with other libraries of your choice (eg. [PUGL](https://github.com/lv2/pugl), [NanoVG](https://github.com/memononen/nanovg), Qt).
 
-There is an optional window library extension ([window.h](src/cplug_extensions/window.h)) to help you get started with writing GUIs. More extensions may be added in future.
-
 All strings are expected to be `\0` terminated & UTF8.
+
+### Extensions
+
+These  optional extensions may help you:
+
+- [window.h](src/cplug_extensions/window.h): cross platform window wrapper. Windows/macOS/Wasm, optional DX11/Metal/Vulkan/WebGPU initialisation
+- [parameters.h](src/cplug_extensions/parameters.h): Plugin <-> DAW synchronisation helpers
 
 ## Changes
 
@@ -24,12 +29,13 @@ The source files are configurable using macros you define. A full list of these 
 
 | Source file            | Lines of code | Description   | Extra dependencies        |
 | ---------------------- | ------------- | ------------- | ------------------------- |
-| cplug.h                | ~350          | Common API    | None                      |
-| cplug_clap.c           | ~900          | CLAP          | `#include <clap/clap.h>`  |
-| cplug_standalone_osx.m | ~1,500        | Standalone    | None                      |
+| cplug.h                | ~400          | Common API    | None                      |
+| cplug_clap.c           | ~1,200        | CLAP          | `#include <clap/clap.h>`  |
 | cplug_auv2.c           | ~1,700        | Audio Unit v2 | None                      |
-| cplug_standalone_win.c | ~1,900        | Standalone    | None                      |
-| cplug_vst3.c           | ~2,700        | VST3          | `#include <vst3_c_api.h>` |
+| cplug_vst3.c           | ~3,000        | VST3          | `#include <vst3_c_api.h>` |
+| cplug_standalone_osx.m | ~1,500        | Standalone    | None                      |
+| cplug_standalone_win.c | ~3,000        | Standalone    | None                      |
+| cplug_standalone_web.c | ~400          | Standalone    | [Emscripten](https://emscripten.org) |
 
 Copies of the CLAP API and VST3 C API are included in the `src` folder for convenience. They're both single files.
 
@@ -37,6 +43,16 @@ Tested using compilers MinGW GCC 8, VS 17.5, Clang 18 (Windows), Clang 16 (Mac),
 
 > [!NOTE]
 > Some versions of MinGW may not ship with `mmeapi.h`, which is required for MIDI in Windows standalone builds. Either define the functions and structs yourself, or use a different compiler for this build
+
+### Web example project
+
+The audio thread shares the wasm memory, so browsers require setting cross-origin isolation COOP/COEP headers for security. The example project contains a lightweight server which does all this. Run the native `Debug` or `Release` build, it will build and serve the Wasm targets. See [CMakePresets.json](CMakePresets.json)
+
+> [!NOTE]
+> Safari has no Web MIDI. If you need it, consider building your own on-screen keyboard
+
+> [!NOTE]
+> Browsers start audio after the first click or key press.
 
 ## Features
 
@@ -55,20 +71,17 @@ Most plugins don't support these features, & most users don't ask for them or kn
 
 ## Roadmap
 
+-   (WIP) Support Linux
+-   (Exists, currently unreleased) Support AAX
 -   CPLUG 2.0:
     - Remove as many macros as possible. Make build scripts as short as possibe. Solve as many problems as possible with C/C++ code, not build scripts
     - Move all cplug methods to one big vtable. This makes supporting multiple plugins in a single dll trivial, want of extensions (eg. parameter, gui, midi) could be implied by setting function pointers on the vtable.
     - Convert everything into to single header library
     - Allow user to hijack `main()` and hook into file changes so they can write their own custom hotreloading code
 -   Finish supporting other note expressions (volume, pan, vibrato, brightness)
--   Emscripten/Web backend
--   Extension: Parameters
 -   AUv2: Support multiple input/output busses
--   AUv2: Support sample accurate processing AUv2
 -   (Maybe) Support Max 4 Live?
 -   (Maybe) Support FL Studio Plugins?
--   (Maybe) Support Linux
--   (I'd rather not) Support AAX
 
 ## Useful Resources
 
@@ -78,6 +91,7 @@ Most plugins don't support these features, & most users don't ask for them or kn
 -   [CLAP Developers: Getting Started](https://cleveraudio.org/developers-getting-started/)
 -   [pluginval](https://github.com/Tracktion/pluginval)
 -   [clap-validator](https://github.com/free-audio/clap-validator)
+-   [Emscripten tutorial](https://emscripten.org/docs/getting_started/Tutorial.html)
 
 ## Licensing
 
