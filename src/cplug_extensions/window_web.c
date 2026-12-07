@@ -160,7 +160,9 @@ static bool pwweb_frame(double time, void* user)
 // Pointer Events with pointer capture, like SetCapture on Windows. Scopes all mouse events to our canvas while a button
 // is held. Other elements on the page get no hover until the button is released.
 // Mouse, pen and the first touch all arrive here. Extra touches are ignored
-// event_type: 0 down, 1 up, 2 move, 3 enter, 4 leave. button: 0 left, 1 middle, 2 right, -1 none
+// event_type: 0 down, 1 up, 2 move, 3 enter, 4 leave, 5 lost. button: 0 left, 1 middle, 2 right, -1 none
+// Lost means the pointerup may never come: capture was taken away, the window lost focus or the page was hidden (eg.
+// a click opened a new tab)
 // clang-format off
 EM_JS(void, pwweb_set_pointer_listeners, (const char* selector, void* pw, int on), {
     const canvas = document.querySelector(UTF8ToString(selector));
@@ -169,6 +171,13 @@ EM_JS(void, pwweb_set_pointer_listeners, (const char* selector, void* pw, int on
         for (const [ name, fn ] of canvas.pwwebPointer)
             canvas.removeEventListener(name, fn);
         canvas.pwwebPointer = null;
+    }
+    if (canvas.pwwebLost)
+    {
+        canvas.removeEventListener("lostpointercapture", canvas.pwwebLost);
+        window.removeEventListener("blur", canvas.pwwebLost);
+        document.removeEventListener("visibilitychange", canvas.pwwebLost);
+        canvas.pwwebLost = null;
     }
     if (!on)
         return;
@@ -215,6 +224,12 @@ EM_JS(void, pwweb_set_pointer_listeners, (const char* selector, void* pw, int on
     for (const [ name, fn ] of listeners)
         canvas.addEventListener(name, fn);
     canvas.pwwebPointer = listeners;
+
+    // Does nothing unless a button is still held. After a normal pointerup there's nothing left to release
+    canvas.pwwebLost = () => _pwweb_on_pointer(pw, 5, -1, -1, -1, 0, false, false, false, false, performance.now());
+    canvas.addEventListener("lostpointercapture", canvas.pwwebLost);
+    window.addEventListener("blur", canvas.pwwebLost);
+    document.addEventListener("visibilitychange", canvas.pwwebLost);
 });
 // Focusable, so it receives key events. No context menu, so right clicks reach the GUI
 EM_JS(void, pwweb_init_canvas, (const char* selector), {
@@ -339,6 +354,10 @@ EMSCRIPTEN_KEEPALIVE void pwweb_on_pointer(
         e.type = PW_EVENT_MOUSE_MOVE;
         pw_event(&e);
     }
+    else if (event_type == 5)
+    {
+        released = pw->buttons_down;
+    }
     else if (event_type == 3 && !pw->mouse_inside)
     {
         e.type           = PW_EVENT_MOUSE_ENTER;
@@ -365,7 +384,7 @@ EMSCRIPTEN_KEEPALIVE void pwweb_on_pointer(
     // release or on the next move, so a release outside the canvas sends the exit itself. GUIs treat an exit as
     // losing the mouse and cancel any drag, so never send one while a button is down
     const bool is_inside = x >= 0 && y >= 0 && x < (double)pw->width && y < (double)pw->height;
-    const bool exited    = event_type == 4 || (event_type == 1 && !is_inside);
+    const bool exited    = event_type == 4 || (event_type == 1 && !is_inside) || (event_type == 5 && released);
     if (exited && pw->mouse_inside && !pw->buttons_down)
     {
         e.type           = PW_EVENT_MOUSE_EXIT;
