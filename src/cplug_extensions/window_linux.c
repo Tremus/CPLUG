@@ -81,8 +81,11 @@ vkCreateXcbSurfaceKHR needs platform headers, so look it up with vkGetInstancePr
     X(vkCmdCopyBufferToImage2)                     \
     X(vkCmdCopyImage2)                             \
     X(vkCmdDispatch)                               \
+    X(vkCmdDispatchIndirect)                       \
     X(vkCmdDraw)                                   \
     X(vkCmdDrawIndexed)                            \
+    X(vkCmdDrawIndexedIndirect)                    \
+    X(vkCmdDrawIndirect)                           \
     X(vkCmdEndRendering)                           \
     X(vkCmdPipelineBarrier2)                       \
     X(vkCmdSetScissor)                             \
