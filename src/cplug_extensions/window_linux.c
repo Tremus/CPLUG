@@ -9,11 +9,11 @@
 Minimal Vulkan loader. dlopens libvulkan.so.1 at runtime so nothing links -lvulkan, and a missing driver is a readable
 error instead of a plugin that silently fails to load.
 
-sokol_gfx's Vulkan backend calls Vulkan functions directly by name, so it's built in the same compile unit, after this
-file (xplug does this in src/platform_linux.c). Every function it and this file use is a static function pointer with the normal Vulkan
+A renderer that calls Vulkan functions directly by name must be built in the same compile unit, after this
+file. Every function it and this file use is a static function pointer with the normal Vulkan
 name, so those direct calls go through these unchanged.
 
-If sokol starts calling a function that isn't listed, the build fails with an implicit declaration error (all
+If the renderer starts calling a function that isn't listed, the build fails with an implicit declaration error (all
 prototypes are disabled with VK_NO_PROTOTYPES). Add it to the right list:
 - PWVK_GLOBAL_FUNCS:   loaded with vkGetInstanceProcAddr(NULL, ...)
 - PWVK_INSTANCE_FUNCS: first parameter is VkInstance or VkPhysicalDevice
@@ -21,7 +21,7 @@ prototypes are disabled with VK_NO_PROTOTYPES). Add it to the right list:
 Device functions are loaded straight from the driver with vkGetDeviceProcAddr. That's fine as globals because there is
 only one VkDevice per process (see below).
 
-Extension functions sokol looks up itself (VK_EXT_descriptor_buffer, vkSetDebugUtilsObjectNameEXT) aren't listed.
+Extension functions the renderer looks up itself (VK_EXT_descriptor_buffer, vkSetDebugUtilsObjectNameEXT) aren't listed.
 vkCreateXcbSurfaceKHR needs platform headers, so look it up with vkGetInstanceProcAddr.
 */
 #if defined(VULKAN_CORE_H_) && !defined(VK_NO_PROTOTYPES)
@@ -222,9 +222,9 @@ static const char* pwvk_load_device(VkDevice device)
 /*
 Vulkan device + swapchain
 
-Requirements are set by sokol_gfx's Vulkan backend: Vulkan 1.3 with VK_EXT_descriptor_buffer, plus dual source
-blending for xvg's subpixel text. Everything is checked here so a missing driver feature is a readable error instead of
-a sokol panic inside the host.
+Requirements are set by the renderer's Vulkan backend: Vulkan 1.3 with VK_EXT_descriptor_buffer, plus dual source
+blending for subpixel text. Everything is checked here so a missing driver feature is a readable error instead of
+a renderer panic inside the host.
 
 Vulkan is loaded by the loader at the top of this file (dlopen libvulkan.so.1). Nothing links -lvulkan.
 
@@ -236,11 +236,9 @@ Usage in the window code:
     create a VkSurfaceKHR with the returned instance
     pwvk_swapchain_init(&swapchain, surface)  // takes ownership of the surface
     every frame:
-        if (pwvk_swapchain_acquire(&swapchain, width_px, height_px))
-        {
-            pw_tick(gui); // sokol renders into swapchain.images[swapchain.image_index]. It must submit a swapchain pass
+        pw_tick(gui);  // the app calls pw_acquire_backbuffer, which calls pwvk_swapchain_acquire
+        if the tick acquired an image:
             pwvk_swapchain_present(&swapchain);
-        }
     pwvk_swapchain_deinit(&swapchain)
     pwvk_context_release()
 
@@ -262,12 +260,12 @@ typedef struct PWVKContext
 enum
 {
     PWVK_MAX_SWAPCHAIN_IMAGES = 8,
-    // Must be more than sokol's SG_NUM_INFLIGHT_FRAMES (2). See PWVKSwapchain
+    // Must be more than the renderer's frames in flight (2). See PWVKSwapchain
     PWVK_NUM_ACQUIRE_SEMAPHORES = 3,
 };
 
 // Vulkan guarantees no surface format, but B8G8R8A8_UNORM is the one every Linux driver offers. Lavapipe under WSLg has
-// no R8G8B8A8. Match this with SG_PIXELFORMAT_BGRA8. Not sRGB: blending happens in gamma space on every backend
+// no R8G8B8A8. Match this with the renderer's BGRA8 swapchain format. Not sRGB: blending happens in gamma space on every backend
 #define PWVK_SWAPCHAIN_FORMAT VK_FORMAT_B8G8R8A8_UNORM
 
 typedef struct PWVKSwapchain
@@ -285,14 +283,14 @@ typedef struct PWVKSwapchain
 
     // A single semaphore pair isn't valid: the next submit can signal render_finished while the last present still
     // waits on it, and the next acquire can signal present_complete while the last submit still waits on it.
-    // sokol takes a new pair every frame (it clears them in sg_commit), so:
+    // The renderer takes a new pair every frame (it clears them at commit), so:
     // - render_finished is per image. Reacquiring an image means its last present is done
-    // - present_complete is per frame, in a ring longer than sokol's frames in flight. sokol waits on the fence of the
+    // - present_complete is per frame, in a ring longer than the renderer's frames in flight. It waits on the fence of the
     //   submit that used a semaphore before it comes round again. Per image isn't enough: with MAILBOX an image can be
-    //   reacquired before sokol has waited on that fence
+    //   reacquired before the renderer has waited on that fence
     // Both survive swapchain recreation
-    VkSemaphore present_complete[PWVK_NUM_ACQUIRE_SEMAPHORES]; // Signalled by acquire, waited on by sokol's submit
-    VkSemaphore render_finished[PWVK_MAX_SWAPCHAIN_IMAGES];    // Signalled by sokol's submit, waited on by present
+    VkSemaphore present_complete[PWVK_NUM_ACQUIRE_SEMAPHORES]; // Signalled by acquire, waited on by the renderer's submit
+    VkSemaphore render_finished[PWVK_MAX_SWAPCHAIN_IMAGES];    // Signalled by the renderer's submit, waited on by present
 } PWVKSwapchain;
 
 static struct
@@ -354,7 +352,7 @@ static const char* PWVK_DEVICE_EXTENSIONS[] = {
     VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,
 };
 
-// Feature structs sokol needs. Used both to query a device and to enable them on the chosen one
+// Feature structs the renderer needs. Used both to query a device and to enable them on the chosen one
 typedef struct PWVKFeatures
 {
     VkPhysicalDeviceFeatures2                  f2;
@@ -375,7 +373,7 @@ static void pwvk_features_chain(PWVKFeatures* f)
     f->descriptor_buffer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
 }
 
-// Returns NULL if the device can run sokol, otherwise the first thing it's missing
+// Returns NULL if the device can run the renderer, otherwise the first thing it's missing
 static const char* pwvk_check_device(VkPhysicalDevice pd, uint32_t* queue_family)
 {
     VkPhysicalDeviceProperties props;
@@ -401,7 +399,7 @@ static const char* pwvk_check_device(VkPhysicalDevice pd, uint32_t* queue_family
         return "dynamicRendering";
     if (!f.v13.synchronization2)
         return "synchronization2";
-    // xvg's subpixel text. sokol reports it as supported without checking
+    // subpixel text. The renderer reports it as supported without checking
     if (!f.f2.features.dualSrcBlend)
         return "dualSrcBlend";
 
@@ -492,7 +490,7 @@ static bool pwvk_context_create(char* err, size_t err_size)
         "VK_KHR_xcb_surface",
         VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME,
 #ifndef NDEBUG
-        VK_EXT_DEBUG_UTILS_EXTENSION_NAME, // sokol uses it for object labels in debug builds
+        VK_EXT_DEBUG_UTILS_EXTENSION_NAME, // the renderer uses it for object labels in debug builds
 #endif
     };
     const char* enabled_exts[8];
@@ -708,7 +706,7 @@ static void pwvk_swapchain_destroy_views(PWVKSwapchain* sc)
 PWVK_FUNC void pwvk_swapchain_deinit(PWVKSwapchain* sc)
 {
     const PWVKContext* ctx = &g_pwvk.ctx;
-    // sokol may still reference the images in flight
+    // the renderer may still reference the images in flight
     vkQueueWaitIdle(ctx->queue);
     pwvk_swapchain_destroy_views(sc);
     if (sc->swapchain)
@@ -775,7 +773,7 @@ static bool pwvk_swapchain_recreate(PWVKSwapchain* sc, uint32_t width, uint32_t 
     if (!(caps.supportedCompositeAlpha & composite_alpha))
         composite_alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
 
-    // Destroy old image views only once sokol is done with them
+    // Destroy old image views only once the renderer is done with them
     vkQueueWaitIdle(ctx->queue);
     pwvk_swapchain_destroy_views(sc);
 
@@ -892,6 +890,9 @@ PWVK_FUNC void pwvk_swapchain_present(PWVKSwapchain* sc)
         cplug_log("[vulkan] vkQueuePresentKHR failed (%d)", res);
 }
 #endif // PW_VULKAN
+
+// No Vulkan window yet. When there is one, this calls pwvk_swapchain_acquire
+void pw_acquire_backbuffer(void* pw) {}
 
 void pw_get_keyboard_focus(void* pw) {}
 void pw_release_keyboard_focus(void* pw) {}

@@ -135,20 +135,16 @@ static bool pwweb_frame(double time, void* user)
         }
     }
 
-    WGPUSurfaceTexture surface_texture = WGPU_SURFACE_TEXTURE_INIT;
-    wgpuSurfaceGetCurrentTexture(pw->surface, &surface_texture);
-    const bool got_texture = surface_texture.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
-                             surface_texture.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
-    if (got_texture)
+    pw_tick(pw->gui);
+
+    if (pw->frame_view)
     {
-        pw->frame_texture = surface_texture.texture;
-        pw->frame_view    = wgpuTextureCreateView(pw->frame_texture, NULL);
-
-        pw_tick(pw->gui);
-
         wgpuTextureViewRelease(pw->frame_view);
+        pw->frame_view = NULL;
+    }
+    if (pw->frame_texture)
+    {
         wgpuTextureRelease(pw->frame_texture);
-        pw->frame_view    = NULL;
         pw->frame_texture = NULL;
     }
     // The browser presents the canvas when this callback returns. There's no wgpuSurfacePresent on the web
@@ -695,6 +691,31 @@ void* pw_get_wgpu_render_view(void* _pw)
 }
 
 void* pw_get_native_window(void* pw) { return (void*)PW_WEB_CANVAS_SELECTOR; }
+
+void pw_acquire_backbuffer(void* _pw)
+{
+    PWWebWindow* pw = _pw;
+    if (pw->frame_view)
+        return;
+
+    WGPUSurfaceTexture surface_texture = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(pw->surface, &surface_texture);
+    if (surface_texture.status == WGPUSurfaceGetCurrentTextureStatus_Outdated)
+    {
+        pwweb_configure_surface(pw);
+        WGPUSurfaceTexture retry_texture = WGPU_SURFACE_TEXTURE_INIT;
+        wgpuSurfaceGetCurrentTexture(pw->surface, &retry_texture);
+        surface_texture = retry_texture;
+    }
+    const bool got_texture = surface_texture.status == WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal ||
+                             surface_texture.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal;
+    // Anything else means the device or context is lost
+    PW_ASSERT(got_texture);
+    (void)got_texture;
+
+    pw->frame_texture = surface_texture.texture;
+    pw->frame_view    = wgpuTextureCreateView(pw->frame_texture, NULL);
+}
 void  pw_get_keyboard_focus(void* pw) { pwweb_focus_canvas(PW_WEB_CANVAS_SELECTOR, 1); }
 bool  pw_check_keyboard_focus(const void* pw) { return pwweb_canvas_has_focus(PW_WEB_CANVAS_SELECTOR) != 0; }
 void  pw_release_keyboard_focus(void* pw) { pwweb_focus_canvas(PW_WEB_CANVAS_SELECTOR, 0); }

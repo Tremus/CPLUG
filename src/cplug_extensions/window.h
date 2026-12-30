@@ -49,11 +49,10 @@ Also gain additional getter functions for:
 - ID3D11RenderTargetView* pRenderTargetView    pw_get_dx11_render_target_view()
 - ID3D11DepthStencilView* pDepthStencilView    pw_get_dx11_depth_stencil_view()
 
-Define the macro PW_METAL to use MTKView instead of NSView.
+Define the macro PW_METAL to back the NSView with a CAMetalLayer.
 Also gain additional getter functions for:
 - id<MTLDevice>       device                   pw_get_metal_device()
-- id<CAMetalDrawable> currentDrawable          pw_get_metal_drawable()
-- id<MTLTexture>      depthStencilTexture      pw_get_metal_depth_stencil_texture()
+- id<CAMetalDrawable> drawable                 pw_get_metal_drawable()
 
 Define the macro PW_VULKAN to automatically set up a Vulkan device & swapchain etc.
 Also gain additional getter functions for:
@@ -136,6 +135,7 @@ void pw_destroy_gui(void* _gui)
 void pw_tick(void* _gui)
 {
     GUI* gui = _gui;
+    pw_acquire_backbuffer(gui->pw);
     // ... draw frame
 }
 
@@ -164,9 +164,9 @@ bool pw_event(const PWEvent* event)
 - [macOS] a compiler supporting Objective-C
 - [macOS] -framework Quartz
 - [macOS] -framework Cocoa
-- [macOS] -framework Metal    (if using Metal)
-- [macOS] -framework MetalKit (if using Metal)
-- [Linux] Vulkan headers (if using Vulkan)
+- [macOS] -framework Metal      (if using Metal)
+- [macOS] -framework QuartzCore (if using Metal)
+- [Linux] Vulkan headers        (if using Vulkan)
 
 >>>>>>>>>>>
 > Roadmap >
@@ -244,11 +244,15 @@ bool pw_event(const struct PWEvent* event);
 
 // GRAPHICS API
 
+// Call in pw_tick before drawing to the window's backbuffer. A tick that doesn't call this presents nothing, and
+// the window keeps showing its last frame. A tick that calls it must draw to the backbuffer, which is presented
+// after pw_tick returns
+void pw_acquire_backbuffer(void* pw);
+
 #if defined(PW_METAL) && defined(__APPLE__)
 
 void* pw_get_metal_device(void* pw);
 void* pw_get_metal_drawable(void* pw);
-void* pw_get_metal_depth_stencil_texture(void* pw);
 
 #endif // PW_METAL
 

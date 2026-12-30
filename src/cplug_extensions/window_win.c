@@ -190,6 +190,11 @@ typedef struct CplugWindow
     ID3D11DepthStencilView* pDepthStencilView;
 
     IDXGIFactory2* pFactory2;
+
+    // Set by pw_acquire_backbuffer, cleared before each pw_tick
+    BOOL BackbufferAcquired;
+    // The last Present didn't return S_OK. The frame is still in the backbuffer, so it's retried next tick
+    BOOL PresentPending;
 #endif
 
     struct
@@ -1182,6 +1187,14 @@ void* pw_get_native_window(void* _pw)
     return pw->hwnd;
 }
 
+void pw_acquire_backbuffer(void* _pw)
+{
+#ifdef PW_DX11
+    CplugWindow* pw        = _pw;
+    pw->BackbufferAcquired = TRUE;
+#endif
+}
+
 #ifdef PW_DX11
 void* pw_get_dx11_device(void* _pw)
 {
@@ -1428,9 +1441,8 @@ DWORD pw_vblank_thread2(_In_ LPVOID lpParameter)
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
-    HMONITOR hMonitor = MonitorFromWindow(pw->hwnd, MONITOR_DEFAULTTONEAREST);
-
-    IDXGIOutput* pOutput = NULL;
+    HMONITOR     hMonitor = NULL;
+    IDXGIOutput* pOutput  = NULL;
 
     // Ticking immediately after the vblank is the worst time to sample input. DWM has just latched its frame, so
     // whatever we present now waits ~1 refresh for the next composition, and input arriving during that refresh waits
@@ -1914,6 +1926,7 @@ LRESULT CALLBACK PWWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
                 PW_ASSERT(SUCCEEDED(hr));
             }
         }
+        pw->BackbufferAcquired = FALSE;
 #endif
 
         pw_tick(pw->gui);
@@ -1921,15 +1934,19 @@ LRESULT CALLBACK PWWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 #ifdef PW_DX11
         if (pw->pSwapchain1)
         {
-            // https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present
-            // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiswapchain1-present1
-            UINT    Flags = DXGI_PRESENT_DO_NOT_WAIT; // Never block the UI/main thread!
-            HRESULT hr    = pw->pSwapchain1->lpVtbl->Present(pw->pSwapchain1, 0, Flags);
-            // TODO: support dirty rectangles
-            // DXGI_PRESENT_PARAMETERS params = {0};
-            // HRESULT                 hr     = pw->pSwapchain1->lpVtbl->Present1(pw->pSwapchain1, 0, Flags, &params);
-            // PW_ASSERT(SUCCEEDED(hr) || hr )
-            PW_ASSERT(hr == S_OK || hr == DXGI_STATUS_OCCLUDED || hr == DXGI_ERROR_WAS_STILL_DRAWING);
+            // Present if the app drew this tick, or a frame it drew earlier hasn't gone through yet
+            BOOL ShouldPresent = pw->BackbufferAcquired || pw->PresentPending;
+            if (ShouldPresent)
+            {
+                // https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-present
+                // https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgiswapchain1-present1
+                UINT    Flags = DXGI_PRESENT_DO_NOT_WAIT; // Never block the UI/main thread!
+                HRESULT hr    = pw->pSwapchain1->lpVtbl->Present(pw->pSwapchain1, 0, Flags);
+                PW_ASSERT(hr == S_OK || hr == DXGI_STATUS_OCCLUDED || hr == DXGI_ERROR_WAS_STILL_DRAWING);
+
+                // The frame is still in the backbuffer, so a present that didn't go through is retried next tick
+                pw->PresentPending = hr != S_OK;
+            }
 
             // Tell the vblank thread how early it needs to post WM_VBLANK. This includes time spent waiting in the
             // message queue, which depends on how busy the host keeps the main thread.

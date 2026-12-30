@@ -36,12 +36,33 @@
 
 #define PW_CLASS PW_MAKE_CLASS(Window)
 
+// Debug switches (0/1) for testing the Metal vsync thread & tick block. All are off by default
+// Once a second, log ticks, frames presented, ticks skipped for a wrong-sized drawable, vsyncs with an empty slot and
+// the longest tick block. Uses cplug_log, which compiles away with NDEBUG
+#ifndef PW_DEBUG_LOG_FRAME_TIMES
+#define PW_DEBUG_LOG_FRAME_TIMES 0
+#endif
+// Every 2 s, keep the GPU busy for about 50 ms so every drawable ends up in use and frames drop
+#ifndef PW_DEBUG_GPU_STALL
+#define PW_DEBUG_GPU_STALL 0
+#endif
+// Sleep 5 ms in the display link callback to widen the teardown race
+#ifndef PW_DEBUG_SLOW_VSYNC_CALLBACK
+#define PW_DEBUG_SLOW_VSYNC_CALLBACK 0
+#endif
+
 #ifdef PW_METAL
-#import <MetalKit/MetalKit.h>
-@interface PW_CLASS : MTKView <NSWindowDelegate, NSDraggingDestination, NSDraggingSource>
-#else
-@interface PW_CLASS : NSView <NSWindowDelegate, NSDraggingDestination, NSDraggingSource>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <CoreVideo/CVDisplayLink.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#if PW_DEBUG_SLOW_VSYNC_CALLBACK
+#include <unistd.h>
+#endif
 #endif // PW_METAL
+
+@interface PW_CLASS : NSView <NSWindowDelegate, NSDraggingDestination, NSDraggingSource>
 {
 @public
     void* gui;
@@ -89,11 +110,412 @@
     UInt32          numDraggedFiles;
     char**          draggedFiles;
     NSTrackingArea* trackingArea;
-#ifndef PW_METAL
+#ifdef PW_METAL
+    id<MTLDevice> device;
+    CAMetalLayer* metalLayer; // Same as self.layer, which only the main thread may read
+
+    // A CVDisplayLink wakes the vsync thread each vsync. The vsync thread acquires a drawable, leaves it in 'slot'
+    // and posts a tick to the main thread. The main thread only ticks with a drawable in hand
+    CVDisplayLinkRef     displayLink;
+    pthread_t            vsyncThread;
+    dispatch_semaphore_t vsync;            // Posted by the display link callback
+    _Atomic(void*)       slot;             // Retained id<CAMetalDrawable> or NULL. Vsync thread fills, main thread empties
+    _Atomic uint64_t     wantedSize;       // Drawable size in pixels, width << 32 | height. Main thread writes
+    uint64_t             appliedSize;      // Last size passed to setDrawableSize:. Vsync thread only
+    _Atomic int          tickPending;      // A tick block is queued on the main run loop
+    _Atomic int          quit;             // Vsync thread exits when set
+    _Atomic int          running;          // 0 while hidden, occluded or miniaturised
+    _Atomic uint64_t     outputHostTime;   // From the display link, for the 60Hz grid
+    uint64_t             nextTickHostTime; // Vsync thread only
+
+    // [Main Thread] Valid during one pw_tick
+    id<CAMetalDrawable> tickDrawable;
+    BOOL                tickAcquired;
+
+#if PW_DEBUG_LOG_FRAME_TIMES
+    _Atomic uint32_t debugEmptySlotVsyncs;    // Vsync thread adds, main thread reads & resets
+    uint32_t         debugTicks;              // [Main Thread] the rest
+    uint32_t         debugFramesPresented;
+    uint32_t         debugWrongSizeSkips;
+    uint64_t         debugLongestTickBlock;   // Host time units
+    uint64_t         debugLastLogHostTime;
+#endif
+#else
     CFRunLoopTimerRef timerRef;
 #endif
 }
 @end
+
+#ifdef PW_METAL
+// [Display link thread]
+// Never wait on anything in here, least of all the main thread. CVDisplayLinkStop on the main thread waits for a
+// running callback to return, so if this waits on the main thread, both hang
+static CVReturn pw_display_link_cb(
+    CVDisplayLinkRef   link,
+    const CVTimeStamp* now,
+    const CVTimeStamp* outputTime,
+    CVOptionFlags      flagsIn,
+    CVOptionFlags*     flagsOut,
+    void*              ctx)
+{
+    PW_CLASS* pw = (PW_CLASS*)ctx;
+#if PW_DEBUG_SLOW_VSYNC_CALLBACK
+    usleep(5000);
+#endif
+    atomic_store(&pw->outputHostTime, outputTime->hostTime);
+    dispatch_semaphore_signal(pw->vsync);
+    return kCVReturnSuccess;
+}
+
+#if PW_DEBUG_LOG_FRAME_TIMES
+// [Main Thread]
+// Call on every exit from the tick block after gui is checked
+static void pw_debug_end_tick_block(PW_CLASS* pw, uint64_t blockStart)
+{
+    uint64_t now     = CVGetCurrentHostTime();
+    uint64_t elapsed = now - blockStart;
+    if (elapsed > pw->debugLongestTickBlock)
+        pw->debugLongestTickBlock = elapsed;
+
+    double hostFreq = CVGetHostClockFrequency();
+    if (pw->debugLastLogHostTime == 0)
+        pw->debugLastLogHostTime = now;
+    if ((double)(now - pw->debugLastLogHostTime) >= hostFreq)
+    {
+        uint32_t emptySlotVsyncs = atomic_exchange(&pw->debugEmptySlotVsyncs, 0);
+        double   longestMs       = (double)pw->debugLongestTickBlock * 1000.0 / hostFreq;
+        cplug_log(
+            "[pw] ticks %u, presented %u, wrong size %u, empty slot vsyncs %u, longest tick block %.3f ms",
+            pw->debugTicks,
+            pw->debugFramesPresented,
+            pw->debugWrongSizeSkips,
+            emptySlotVsyncs,
+            longestMs);
+        (void)emptySlotVsyncs;
+        (void)longestMs;
+
+        pw->debugTicks            = 0;
+        pw->debugFramesPresented  = 0;
+        pw->debugWrongSizeSkips   = 0;
+        pw->debugLongestTickBlock = 0;
+        pw->debugLastLogHostTime  = now;
+    }
+}
+#endif // PW_DEBUG_LOG_FRAME_TIMES
+
+// [Vsync thread]
+// Once this thread starts, only it calls setDrawableSize: & nextDrawable. nextDrawable may wait up to 1 s when the
+// window server holds every drawable, which is fine here and never fine on the main thread
+static void* pw_vsync_thread(void* arg)
+{
+    PW_CLASS*     pw    = (PW_CLASS*)arg;
+    CAMetalLayer* layer = pw->metalLayer;
+
+    // Ticks follow a fixed 60Hz grid of display times, so 120Hz ProMotion displays still get 60fps
+    double   hostFreq = CVGetHostClockFrequency();
+    uint64_t period   = (uint64_t)(hostFreq / 60.0);
+    // Display times jitter a little. Without some slack, a 60Hz vsync landing just before the grid skips a frame
+    uint64_t slack = period / 4;
+
+#if PW_DEBUG_GPU_STALL
+    // A compute pass wide enough to fill the GPU, on its own queue so it doesn't wait on the frames
+    id<MTLCommandQueue>          stallQueue    = nil;
+    id<MTLComputePipelineState>  stallPipeline = nil;
+    id<MTLBuffer>                stallOut      = nil;
+    id<MTLCommandBuffer>         stallPrev     = nil; // Retained until it completes
+    uint32_t                     stallIters    = 1 << 16;
+    uint64_t                     stallNextTime = 0;
+    @autoreleasepool
+    {
+        id<MTLDevice> device = pw->device;
+        const char*   source = "#include <metal_stdlib>\n"
+                               "using namespace metal;\n"
+                               "kernel void pw_stall(device uint* out [[buffer(0)]],\n"
+                               "                     constant uint& iters [[buffer(1)]],\n"
+                               "                     uint id [[thread_position_in_grid]])\n"
+                               "{\n"
+                               "    uint x = id;\n"
+                               "    for (uint i = 0; i < iters; i++)\n"
+                               "        x = x * 1664525u + 1013904223u;\n"
+                               "    if (x == 0xdeadbeefu)\n"
+                               "        out[0] = x;\n"
+                               "}\n";
+        NSString*      sourceStr = [NSString stringWithUTF8String:source];
+        NSError*       error     = nil;
+        id<MTLLibrary> library   = [device newLibraryWithSource:sourceStr options:nil error:&error];
+        if (library != nil)
+        {
+            id<MTLFunction> function = [library newFunctionWithName:@"pw_stall"];
+            if (function != nil)
+            {
+                stallPipeline = [device newComputePipelineStateWithFunction:function error:&error];
+                [function release];
+            }
+            [library release];
+        }
+        if (stallPipeline != nil)
+        {
+            stallQueue = [device newCommandQueue];
+            stallOut   = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+        }
+        else
+        {
+            NSString*   description = [error localizedDescription];
+            const char* reason      = description != nil ? [description UTF8String] : "unknown";
+            cplug_log("[pw] GPU stall shader failed: %s", reason);
+            (void)reason;
+        }
+    }
+#endif // PW_DEBUG_GPU_STALL
+
+    while (1)
+    {
+        dispatch_semaphore_wait(pw->vsync, DISPATCH_TIME_FOREVER);
+
+        int shouldQuit = atomic_load(&pw->quit);
+        if (shouldQuit)
+            break;
+        int isRunning = atomic_load(&pw->running);
+        if (! isRunning)
+            continue;
+
+        @autoreleasepool
+        {
+            void* slot = atomic_load(&pw->slot);
+            if (slot == NULL)
+            {
+                uint64_t wanted = atomic_load(&pw->wantedSize);
+                if (wanted != pw->appliedSize)
+                {
+                    CGSize size = {(double)(wanted >> 32), (double)(wanted & 0xffffffff)};
+                    [layer setDrawableSize:size];
+                    pw->appliedSize = wanted;
+                }
+
+                // nil after a timeout, in which case we try again next vsync
+                id<CAMetalDrawable> drawable = [layer nextDrawable];
+                if (drawable != nil)
+                {
+                    [drawable retain];
+                    slot = (void*)drawable;
+                    atomic_store(&pw->slot, slot);
+                }
+            }
+#if PW_DEBUG_LOG_FRAME_TIMES
+            if (slot == NULL)
+                atomic_fetch_add(&pw->debugEmptySlotVsyncs, 1);
+#endif
+
+#if PW_DEBUG_GPU_STALL
+            if (stallPrev != nil)
+            {
+                MTLCommandBufferStatus status = [stallPrev status];
+                if (status >= MTLCommandBufferStatusCompleted)
+                {
+                    // Aim the next stall at 50 ms of GPU time
+                    if (@available(macOS 10.15, *))
+                    {
+                        CFTimeInterval gpuStart = [stallPrev GPUStartTime];
+                        CFTimeInterval gpuEnd   = [stallPrev GPUEndTime];
+                        double         ms       = (gpuEnd - gpuStart) * 1000.0;
+                        if (ms > 0)
+                        {
+                            double iters = (double)stallIters * 50.0 / ms;
+                            iters        = iters < 1024.0 ? 1024.0 : iters;
+                            iters        = iters > (double)(1u << 30) ? (double)(1u << 30) : iters;
+                            stallIters   = (uint32_t)iters;
+                        }
+                    }
+                    [stallPrev release];
+                    stallPrev = nil;
+                }
+            }
+            uint64_t stallNow = atomic_load(&pw->outputHostTime);
+            if (stallPipeline != nil && stallPrev == nil && stallNow >= stallNextTime)
+            {
+                stallNextTime = stallNow + (uint64_t)(hostFreq * 2.0);
+
+                id<MTLCommandBuffer>         cmdBuf  = [stallQueue commandBuffer];
+                id<MTLComputeCommandEncoder> encoder = [cmdBuf computeCommandEncoder];
+                [encoder setComputePipelineState:stallPipeline];
+                [encoder setBuffer:stallOut offset:0 atIndex:0];
+                [encoder setBytes:&stallIters length:sizeof(stallIters) atIndex:1];
+                // 64 threads per group fits every pipeline's maxTotalThreadsPerThreadgroup
+                [encoder dispatchThreadgroups:MTLSizeMake(4096, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [encoder endEncoding];
+                [cmdBuf commit];
+                stallPrev = [cmdBuf retain];
+            }
+#endif // PW_DEBUG_GPU_STALL
+
+            int      pending    = atomic_load(&pw->tickPending);
+            uint64_t outputTime = atomic_load(&pw->outputHostTime);
+            if (slot != NULL && pending == 0 && outputTime + slack >= pw->nextTickHostTime)
+            {
+                pw->nextTickHostTime += period;
+                // Fell more than a period behind, or this is the first tick
+                if (pw->nextTickHostTime <= outputTime)
+                    pw->nextTickHostTime = outputTime + period;
+
+                atomic_store(&pw->tickPending, 1);
+
+                // Copying the block retains the view, so a block still queued at teardown keeps it alive until it runs.
+                // kCFRunLoopCommonModes keeps ticks coming during menu tracking, live resize & other modal loops
+                CFRunLoopRef mainLoop = CFRunLoopGetMain();
+                CFRunLoopPerformBlock(mainLoop, kCFRunLoopCommonModes, ^{
+                  atomic_store(&pw->tickPending, 0);
+                  if (pw->gui == NULL)
+                      return;
+#if PW_DEBUG_LOG_FRAME_TIMES
+                  uint64_t debugBlockStart = CVGetCurrentHostTime();
+#endif
+
+                  // We only post when the slot is full, but a pw_tick slower than one grid step lets us post again
+                  // before the previous block empties it
+                  id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)atomic_load(&pw->slot);
+                  if (drawable == nil)
+                  {
+#if PW_DEBUG_LOG_FRAME_TIMES
+                      pw_debug_end_tick_block(pw, debugBlockStart);
+#endif
+                      return;
+                  }
+
+                  // The window was resized after this was acquired. Releasing it unpresented gives it back to the
+                  // layer, and the vsync thread acquires one at the new size next vsync
+                  id<MTLTexture> texture   = drawable.texture;
+                  uint64_t       drawnSize = ((uint64_t)texture.width << 32) | (uint64_t)texture.height;
+                  uint64_t       wanted    = atomic_load(&pw->wantedSize);
+                  if (drawnSize != wanted)
+                  {
+                      void* expected = (void*)drawable;
+                      bool  emptied  = atomic_compare_exchange_strong(&pw->slot, &expected, NULL);
+                      if (emptied)
+                          [drawable release];
+#if PW_DEBUG_LOG_FRAME_TIMES
+                      pw->debugWrongSizeSkips++;
+                      pw_debug_end_tick_block(pw, debugBlockStart);
+#endif
+                      return;
+                  }
+
+                  pw->tickDrawable = drawable;
+                  pw->tickAcquired = NO;
+                  pw_tick(pw->gui);
+                  pw->tickDrawable = nil;
+#if PW_DEBUG_LOG_FRAME_TIMES
+                  pw->debugTicks++;
+                  if (pw->tickAcquired)
+                      pw->debugFramesPresented++;
+#endif
+
+                  // The command buffer retained the drawable in presentDrawable:, so it lives until presented.
+                  // A tick that didn't acquire leaves it in the slot for the next tick
+                  if (pw->tickAcquired)
+                  {
+                      void* expected = (void*)drawable;
+                      bool  emptied  = atomic_compare_exchange_strong(&pw->slot, &expected, NULL);
+                      if (emptied)
+                          [drawable release];
+                  }
+#if PW_DEBUG_LOG_FRAME_TIMES
+                  pw_debug_end_tick_block(pw, debugBlockStart);
+#endif
+                });
+                CFRunLoopWakeUp(mainLoop);
+            }
+        }
+    }
+
+#if PW_DEBUG_GPU_STALL
+    // Releasing a committed command buffer is fine, the queue keeps it until it completes
+    if (stallPrev != nil)
+        [stallPrev release];
+    if (stallOut != nil)
+        [stallOut release];
+    if (stallPipeline != nil)
+        [stallPipeline release];
+    if (stallQueue != nil)
+        [stallQueue release];
+#endif
+
+    // The main thread is waiting to join us, so nothing else touches the slot now
+    void* slot = atomic_exchange(&pw->slot, NULL);
+    if (slot != NULL)
+        [(id)slot release];
+    return NULL;
+}
+
+// [Main Thread]
+// Only the vsync thread may call setDrawableSize:, so we leave the size for it to pick up
+static void pw_set_wanted_size(PW_CLASS* pw, double width, double height)
+{
+    CAMetalLayer* layer        = pw->metalLayer;
+    double        screen_scale = (double)pw_get_backing_scale_factor(pw);
+    double        layer_scale  = [layer contentsScale];
+
+    // NOTE: Old intel macs and/or older versions of macOS do not always keep the layers contentScale factor in
+    // sync with the screens backingScale factor, so we have to...
+    // This appears to have been fixed in newer versions of macOS, or since the M1 series
+    if (layer_scale != screen_scale)
+    {
+        [layer setContentsScale:screen_scale];
+    }
+
+    uint64_t w = (uint64_t)(width * screen_scale);
+    uint64_t h = (uint64_t)(height * screen_scale);
+    atomic_store(&pw->wantedSize, (w << 32) | h);
+}
+
+// [Main Thread]
+// The one place that pauses or resumes the display link & vsync thread. While the window server holds every drawable
+// (occluded, miniaturised), nextDrawable would only time out, so we stop asking
+static void pw_update_running(PW_CLASS* pw)
+{
+    if (pw->displayLink == NULL)
+        return;
+
+    NSWindow* window    = pw.window;
+    BOOL      hasWindow = window != nil;
+    BOOL      hidden    = [pw isHiddenOrHasHiddenAncestor];
+    BOOL      visible   = hasWindow && (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    BOOL      minimised = hasWindow && window.isMiniaturized;
+    BOOL      shouldRun = hasWindow && ! hidden && visible && ! minimised;
+
+    Boolean linkRunning = CVDisplayLinkIsRunning(pw->displayLink);
+    if (shouldRun)
+    {
+        atomic_store(&pw->running, 1);
+        if (! linkRunning)
+        {
+            CVReturn err = CVDisplayLinkStart(pw->displayLink);
+            PW_ASSERT(err == kCVReturnSuccess);
+        }
+    }
+    else
+    {
+        atomic_store(&pw->running, 0);
+        if (linkRunning)
+            CVDisplayLinkStop(pw->displayLink);
+    }
+}
+
+// [Main Thread]
+// Points the display link at the display the window is on
+static void pw_update_link_display(PW_CLASS* pw)
+{
+    if (pw->displayLink == NULL)
+        return;
+
+    NSScreen* screen       = pw.window.screen;
+    NSNumber* screenNumber = [screen.deviceDescription objectForKey:@"NSScreenNumber"];
+    if (screenNumber != nil)
+    {
+        CGDirectDisplayID displayID = (CGDirectDisplayID)[screenNumber unsignedIntValue];
+        CVDisplayLinkSetCurrentCGDisplay(pw->displayLink, displayID);
+    }
+}
+#endif // PW_METAL
 
 #ifndef PW_METAL
 void pw_timer_cb(CFRunLoopTimerRef timer, void* info)
@@ -339,6 +761,32 @@ PWEvent pwTranslateMouseEvent(PW_CLASS* pw, NSEvent* event)
         gui = pw_create_gui(plugin, self);
         PW_ASSERT(gui);
 
+#ifdef PW_METAL
+        {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            PW_ASSERT(sem);
+            self->vsync = sem;
+            atomic_store(&self->slot, NULL);
+            atomic_store(&self->tickPending, 0);
+            atomic_store(&self->quit, 0);
+            // pw_update_running below decides whether to start
+            atomic_store(&self->running, 0);
+            self->nextTickHostTime = 0;
+
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+            int threadErr = pthread_create(&self->vsyncThread, &attr, pw_vsync_thread, (void*)self);
+            PW_ASSERT(threadErr == 0);
+            pthread_attr_destroy(&attr);
+
+            CVReturn linkErr = CVDisplayLinkCreateWithActiveCGDisplays(&self->displayLink);
+            PW_ASSERT(linkErr == kCVReturnSuccess);
+            CVDisplayLinkSetOutputCallback(self->displayLink, pw_display_link_cb, (void*)self);
+        }
+#endif // PW_METAL
+
 #ifndef PW_METAL
         CFRunLoopTimerContext context = {};
         context.info                  = self;
@@ -352,6 +800,43 @@ PWEvent pwTranslateMouseEvent(PW_CLASS* pw, NSEvent* event)
 
         [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
     }
+
+#ifdef PW_METAL
+    // Runs on every call, so the observers, display and pause state follow the view if it moves straight to another
+    // window or out of one. Removing with object:nil drops our registrations on any previous window
+    if (self->displayLink)
+    {
+        NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
+
+        [center removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:nil];
+        [center removeObserver:self name:NSWindowDidMiniaturizeNotification object:nil];
+        [center removeObserver:self name:NSWindowDidDeminiaturizeNotification object:nil];
+        [center removeObserver:self name:NSWindowDidChangeScreenNotification object:nil];
+
+        if (window)
+        {
+            [center addObserver:self
+                       selector:@selector(parentWindowVisibilityChanged)
+                           name:NSWindowDidChangeOcclusionStateNotification
+                         object:window];
+            [center addObserver:self
+                       selector:@selector(parentWindowVisibilityChanged)
+                           name:NSWindowDidMiniaturizeNotification
+                         object:window];
+            [center addObserver:self
+                       selector:@selector(parentWindowVisibilityChanged)
+                           name:NSWindowDidDeminiaturizeNotification
+                         object:window];
+            [center addObserver:self
+                       selector:@selector(parentWindowDidChangeScreen)
+                           name:NSWindowDidChangeScreenNotification
+                         object:window];
+        }
+
+        pw_update_link_display(self);
+        pw_update_running(self);
+    }
+#endif // PW_METAL
 
     [super viewDidMoveToWindow];
 }
@@ -374,6 +859,35 @@ PWEvent pwTranslateMouseEvent(PW_CLASS* pw, NSEvent* event)
     [center removeObserver:self name:NSWindowWillStartLiveResizeNotification object:nil];
     [center removeObserver:self name:NSWindowDidEndLiveResizeNotification object:nil];
     [center removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
+#ifdef PW_METAL
+    [center removeObserver:self name:NSWindowDidChangeOcclusionStateNotification object:nil];
+    [center removeObserver:self name:NSWindowDidMiniaturizeNotification object:nil];
+    [center removeObserver:self name:NSWindowDidDeminiaturizeNotification object:nil];
+    [center removeObserver:self name:NSWindowDidChangeScreenNotification object:nil];
+
+    // Teardown blocks the main thread until the vsync thread exits. Usually that takes microseconds, but up to 1 s if
+    // the thread is inside nextDrawable. After this only the main thread touches the view's state. A tick block
+    // still queued holds its own retain on the view, sees gui == NULL and returns
+    atomic_store(&self->running, 0);
+    if (self->displayLink)
+    {
+        // Assumed to wait for a callback already in progress, so nothing touches the view from the link after this
+        CVDisplayLinkStop(self->displayLink);
+        CVDisplayLinkRelease(self->displayLink);
+        self->displayLink = NULL;
+    }
+    if (self->vsync)
+    {
+        // The thread releases any drawable left in the slot on its way out
+        atomic_store(&self->quit, 1);
+        dispatch_semaphore_signal(self->vsync);
+        int joinErr = pthread_join(self->vsyncThread, NULL);
+        PW_ASSERT(joinErr == 0);
+
+        dispatch_release(self->vsync);
+        self->vsync = NULL;
+    }
+#endif // PW_METAL
 
     if (self->keyEventMonitor)
     {
@@ -391,26 +905,48 @@ PWEvent pwTranslateMouseEvent(PW_CLASS* pw, NSEvent* event)
         pw_destroy_gui(self->gui);
         self->gui = NULL;
     }
-#ifdef PW_METAL
-    [self setPaused:YES];
-    [self setDelegate:nil];
-    self.device = nil; // NOTE: This is a MTKView property. In objc, this calls a 'setter' which decrements the ref
-#endif
 
     [super removeFromSuperview];
 }
 
 #ifdef PW_METAL
-- (void)drawRect:(NSRect)rect
+// AppKit calls this when wantsLayer is set, and retains what it returns
+- (CALayer*)makeBackingLayer { return [CAMetalLayer layer]; }
+
+// Occlusion, miniaturise & deminiaturise
+- (void)parentWindowVisibilityChanged { pw_update_running(self); }
+
+- (void)parentWindowDidChangeScreen { pw_update_link_display(self); }
+
+// Called when this view or an ancestor is hidden or shown, including by the host
+- (void)viewDidHide
 {
-    // NOTE: drawRect() could still be scheduled by CVDisplayLink on another thread after the users GUI has been
-    // destroyed
-    // The safest thing to would be to synchronously stop the CVDisplayLink thread, but I don't know how to do that
-    // without rolling my own vsync.
-    // The simplest thing to do is use conditional logic
-    if (self.paused || self.device == nil || self->gui == nil)
-        return;
-    pw_tick(gui);
+    [super viewDidHide];
+    pw_update_running(self);
+}
+
+- (void)viewDidUnhide
+{
+    [super viewDidUnhide];
+    pw_update_running(self);
+}
+
+- (void)viewDidChangeBackingProperties
+{
+    [super viewDidChangeBackingProperties];
+    NSSize size = self.bounds.size;
+    pw_set_wanted_size(self, size.width, size.height);
+}
+
+// The device lives as long as the view, so a host can remove and re-add the view without losing it
+- (void)dealloc
+{
+    if (device)
+    {
+        [device release];
+        device = nil;
+    }
+    [super dealloc];
 }
 #endif
 
@@ -962,6 +1498,10 @@ void* cplug_createGUI(CplugHostContext* hostCtx, void* userPlugin)
     // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/DragandDrop/DragandDrop.html
     [pw registerForDraggedTypes:[NSArray arrayWithObjects:NSFilenamesPboardType, nil]];
 
+#ifdef PW_METAL
+    // Creates the layer with makeBackingLayer
+    pw.wantsLayer = YES;
+#endif
     pw.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
     // Setting layerContentsPlacement helps prevent gross looking stretching when resizing a window
     // https://thume.ca/2019/06/19/glitchless-metal-window-resizing/
@@ -969,10 +1509,38 @@ void* cplug_createGUI(CplugHostContext* hostCtx, void* userPlugin)
     pw.layer.opaque           = YES;
 
 #ifdef PW_METAL
-    // https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()?language=objc
-    pw.device                  = MTLCreateSystemDefaultDevice();
-    pw.colorPixelFormat        = MTLPixelFormatBGRA8Unorm;
-    pw.depthStencilPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    {
+        // https://developer.apple.com/documentation/metal/mtlcreatesystemdefaultdevice()?language=objc
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        PW_ASSERT(device);
+        pw->device = device;
+
+        CAMetalLayer* layer = (CAMetalLayer*)pw.layer;
+        BOOL          isMetalLayer = [layer isKindOfClass:[CAMetalLayer class]];
+        PW_ASSERT(isMetalLayer);
+        layer.device          = device;
+        layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
+        layer.framebufferOnly = YES;
+        if (@available(macOS 10.13.2, *))
+            layer.maximumDrawableCount = 3;
+        if (@available(macOS 10.13, *))
+        {
+            layer.displaySyncEnabled = YES;
+            // A nil drawable after 1 s leaves the slot empty for that vsync instead of waiting forever
+            layer.allowsNextDrawableTimeout = YES;
+        }
+
+        // There's no window yet, so this is usually 1. cplug_setSize corrects it once the view has a screen
+        // Set here because the vsync thread doesn't exist yet. Once it does, only it calls setDrawableSize:
+        float    scale        = pw_get_backing_scale_factor(pw);
+        uint64_t w            = (uint64_t)(info.init_size.width * scale);
+        uint64_t h            = (uint64_t)(info.init_size.height * scale);
+        CGSize   drawableSize = {(double)w, (double)h};
+        layer.drawableSize    = drawableSize;
+        pw->metalLayer        = layer;
+        pw->appliedSize       = (w << 32) | h;
+        atomic_store(&pw->wantedSize, pw->appliedSize);
+    }
     setenv("MTL_HUD_ENABLED", "1", 1);
 #else
     pw->timerRef = NULL;
@@ -1003,6 +1571,9 @@ void cplug_setVisible(void* userGUI, bool visible)
 {
     PW_CLASS* pw = (PW_CLASS*)userGUI;
     [pw setHidden:(visible ? NO : YES)];
+#ifdef PW_METAL
+    pw_update_running(pw);
+#endif
 }
 
 void cplug_getSize(void* userGUI, uint32_t* width, uint32_t* height)
@@ -1070,27 +1641,7 @@ bool cplug_setSize(void* userGUI, uint32_t width, uint32_t height)
     [pw setFrameSize:size];
 
 #ifdef PW_METAL
-    if (pw.layer)
-    {
-        CAMetalLayer* layer        = (CAMetalLayer*)pw.layer;
-        double        screen_scale = (double)pw_get_backing_scale_factor(pw);
-        double        layer_scale  = [layer contentsScale];
-
-        // NOTE: Old intel macs and/or older versions of macOS do not always keep the layers contentScale factor in
-        // sync with the screens backingScale factor, so we have to...
-        // This appears to have been fixed in newer versions of macOS, or since the M1 series
-        if (layer_scale != screen_scale)
-        {
-            [layer setContentsScale:screen_scale];
-        }
-
-        CGSize currentSize = [layer drawableSize];
-        CGSize nextSize    = {width * screen_scale, height * screen_scale};
-        if (currentSize.width != nextSize.width || currentSize.height != nextSize.height)
-        {
-            [layer setDrawableSize:nextSize];
-        }
-    }
+    pw_set_wanted_size(pw, width, height);
 #endif
 
     return true;
@@ -1128,10 +1679,20 @@ float pw_get_backing_scale_factor(void* _pw)
 void* pw_get_native_window(void* _pw) { return _pw; }
 
 #ifdef PW_METAL
+void pw_acquire_backbuffer(void* _pw)
+{
+    PW_CLASS* pw     = (PW_CLASS*)_pw;
+    pw->tickAcquired = YES;
+}
+#else
+void pw_acquire_backbuffer(void* _pw) {}
+#endif
+
+#ifdef PW_METAL
 void* pw_get_metal_device(void* _pw)
 {
     PW_CLASS*     pw     = (PW_CLASS*)_pw;
-    id<MTLDevice> device = pw.device;
+    id<MTLDevice> device = pw->device;
     PW_ASSERT(device);
     return device;
 }
@@ -1139,24 +1700,9 @@ void* pw_get_metal_device(void* _pw)
 void* pw_get_metal_drawable(void* _pw)
 {
     PW_CLASS*           pw       = (PW_CLASS*)_pw;
-    id<CAMetalDrawable> drawable = [pw currentDrawable];
+    id<CAMetalDrawable> drawable = pw->tickDrawable;
     PW_ASSERT(drawable);
     return drawable;
-}
-
-void* pw_get_metal_depth_stencil_texture(void* _pw)
-{
-    PW_CLASS*      pw           = (PW_CLASS*)_pw;
-    id<MTLTexture> depthStencil = [pw depthStencilTexture];
-    PW_ASSERT(depthStencil);
-    return depthStencil;
-}
-void* pw_get_metal_msaa_tex(void* _pw)
-{
-    PW_CLASS*      pw   = (PW_CLASS*)_pw;
-    id<MTLTexture> msaa = [pw multisampleColorTexture];
-    PW_ASSERT(msaa);
-    return msaa;
 }
 #endif
 
