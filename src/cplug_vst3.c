@@ -1313,9 +1313,9 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE VST3NoteExpression_getNoteExpressionInf
         info->typeId = Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID;
 
         // set some strings
-        swprintf((wchar_t*)info->title, 128, L"%ls", L"Tuning");
-        swprintf((wchar_t*)info->shortTitle, 128, L"%ls", L"Tun");
-        swprintf((wchar_t*)info->units, 128, L"%ls", L"Half Tone");
+        _cplug_utf8To16(info->title, "Tuning", 128);
+        _cplug_utf8To16(info->shortTitle, "Tun", 128);
+        _cplug_utf8To16(info->units, "Half Tone", 128);
 
         info->unitId                = -1; // no unit wanted
         info->associatedParameterId = -1; // no associated parameter wanted
@@ -1350,7 +1350,9 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE VST3NoteExpression_getNoteExpressionStr
     {
         // here we have to convert a normalized value to a Tuning string representation
         double denormalised = valueNormalized = (240 * valueNormalized) - 120; // compute half Tones
-        swprintf((wchar_t*)string, 128, L"%.*lf", 2, denormalised);
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%.2f", denormalised);
+        _cplug_utf8To16(string, buf, 128);
 
         return Steinberg_kResultTrue;
     }
@@ -1372,9 +1374,11 @@ Steinberg_tresult SMTG_STDMETHODCALLTYPE VST3NoteExpression_getNoteExpressionVal
     if (busIndex == 0 && channel == 0 && id == Steinberg_Vst_NoteExpressionTypeIDs_kTuningTypeID)
     {
         // here we have to convert a given tuning string (half Tone) to a normalized value
-        double tmp   = 0;
-        int    count = swscanf((const wchar_t*)string, L"%lf", &tmp);
-        if (count)
+        double tmp = 0;
+        char   as_utf8[128];
+        // The last character may take up to 4 bytes
+        _cplug_utf16To8(as_utf8, string, sizeof(as_utf8) - 3);
+        if (sscanf(as_utf8, "%lf", &tmp) == 1)
         {
             *valueNormalized = (tmp + 120) / 240;
             return Steinberg_kResultTrue;
@@ -1560,7 +1564,7 @@ static Steinberg_tresult SMTG_STDMETHODCALLTYPE VST3Controller_getParamStringByV
     // FL Studio 2025 wants to know the names of your MIDI paramters...
     if (cplug_is_midi_param(paramId))
     {
-        wcsncpy((wchar_t*)output, L"MIDI", 128);
+        _cplug_utf8To16(output, "MIDI", 128);
         return Steinberg_kResultOk;
     }
 
